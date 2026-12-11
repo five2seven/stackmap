@@ -16,10 +16,10 @@ footer {
   gap: 0.8rem;
   margin-top: 1rem;
   padding: 0.85rem 1rem;
-  border: 1px solid #d2a33a;
+  border: 1px solid var(--demo-border);
   border-radius: 0.65rem;
-  background: #fff5cf;
-  color: #59400b;
+  background: var(--demo-bg);
+  color: var(--demo-ink);
 }
 
 .demo-banner strong {
@@ -76,6 +76,21 @@ h3 {
   gap: 0.7rem;
 }
 
+.theme-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+
+.theme-toggle select {
+  width: auto;
+  min-height: 2.6rem;
+  padding: 0.5rem 0.7rem;
+}
+
 .button {
   min-height: 2.6rem;
   padding: 0.65rem 1rem;
@@ -87,12 +102,12 @@ h3 {
 }
 
 .button.primary {
-  background: var(--accent);
-  color: white;
+  background: var(--accent-strong);
+  color: var(--on-accent);
 }
 
 .button.primary:hover {
-  background: var(--accent-dark);
+  background: var(--accent-strong-hover);
 }
 
 .button.ghost {
@@ -101,14 +116,14 @@ h3 {
 }
 
 .button.quiet {
-  border-color: #bfd3c8;
+  border-color: var(--border-hover);
   background: var(--accent-soft);
   color: var(--accent-dark);
 }
 
 .button.danger-fill {
   background: var(--danger);
-  color: white;
+  color: var(--on-danger);
 }
 
 .text-button,
@@ -432,9 +447,9 @@ textarea {
   width: 100%;
   min-height: 2.65rem;
   padding: 0.65rem 0.75rem;
-  border: 1px solid #cbd3cc;
+  border: 1px solid var(--input-border);
   border-radius: 0.5rem;
-  background: white;
+  background: var(--surface-input);
   color: var(--ink);
 }
 
@@ -458,7 +473,7 @@ textarea {
 }
 
 .service-card:hover {
-  border-color: #b8c8bd;
+  border-color: var(--border-hover);
 }
 
 .service-main {
@@ -496,8 +511,8 @@ textarea {
 }
 
 .status-badge {
-  background: #edf0ed;
-  color: #56605b;
+  background: var(--badge-neutral-bg);
+  color: var(--badge-neutral-ink);
 }
 
 .status-active {
@@ -506,8 +521,8 @@ textarea {
 }
 
 .status-planned {
-  background: #e8edfa;
-  color: #3c568b;
+  background: var(--badge-planned-bg);
+  color: var(--badge-planned-ink);
 }
 
 .status-retired {
@@ -515,8 +530,8 @@ textarea {
 }
 
 .issue-badge {
-  background: #f0ebe0;
-  color: #755f2c;
+  background: var(--badge-issue-bg);
+  color: var(--badge-issue-ink);
 }
 
 .conflict-badge {
@@ -591,7 +606,7 @@ textarea {
   height: 3.8rem;
   margin-bottom: 1rem;
   place-items: center;
-  border: 1px solid #bad1c3;
+  border: 1px solid var(--border-hover);
   border-radius: 50%;
   color: var(--accent);
   font-size: 2rem;
@@ -639,7 +654,7 @@ textarea {
   gap: 0.45rem 0.8rem;
   min-height: 2.65rem;
   padding: 0.65rem 0.75rem;
-  border: 1px solid #cbd3cc;
+  border: 1px solid var(--input-border);
   border-radius: 0.5rem;
 }
 
@@ -782,8 +797,8 @@ textarea {
   align-items: center;
   justify-content: space-between;
   gap: 2rem;
-  border-color: #e3bd83;
-  background: #fffaf1;
+  border-color: var(--warning-border);
+  background: var(--warning-surface);
 }
 
 .import-review p:last-child {

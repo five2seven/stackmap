@@ -236,6 +236,26 @@ checks guard the boundary, and no fallback or synchronization path exists betwee
 
 **Consequences:** SQLite remains authoritative. Already-bound containers are skipped by default, stale or reused previews fail closed, and full restore clears bindings while portable backup schema version 1 remains unchanged. There is no polling, background refresh, automatic import, Docker socket access, or public-demo integration.
 
+## ADR-010: Restricted Docker and Compose discovery alongside Portainer
+
+**Status:** Accepted
+
+**Context:** Users without Portainer, or who do not want to export and import backups, need other ways to seed StackMap. Raw Docker access is privileged even with TLS or a read-only socket bind, and Compose files commonly contain secrets.
+
+**Decision:** Keep Portainer import and add two server-mediated sources. Docker targets are configured by the operator with `STACKMAP_DOCKER_TARGETS`; URLs must be HTTPS unless literal loopback, and tokens stay server-side. A Docker client requests only `/info`, `/version`, and `/containers/json?all=true`, rejects redirects, and projects responses onto an explicit inventory allowlist, never reading environment variables or labels. It reuses the existing preview, binding, conflict, and create-only confirmation service. Compose YAML is parsed server-side with strict, unique-key, core-schema YAML, bounded aliases and size, and an explicit field allowlist; `environment`, `env_file`, `secrets`, `configs`, `labels`, `command`, and `entrypoint` are ignored, and nothing is executed, interpolated, or fetched. Confirmation re-validates shape, immutable fields, hosts, networks, port subsets, purpose-only path edits, duplicates, and revision before one atomic import.
+
+**Consequences:** SQLite remains authoritative and existing services are never updated. There is no Docker socket mount, generic Docker proxy, client-supplied URL or path, secret collection, polling, background refresh, automatic import, or public-demo integration. Compose import records declared configuration rather than live state, and SSH, Podman, Proxmox, and Kubernetes remain unimplemented.
+
+## ADR-011: Theme preference with demo isolation
+
+**Status:** Accepted
+
+**Context:** Users requested light and dark appearance without weakening the public demo's no-persistence boundary.
+
+**Decision:** Resolve a light, dark, or system preference in the frontend, apply it through CSS custom properties, and persist the choice only in production browser storage. While the preference is `system`, follow `prefers-color-scheme` changes. In the static demo, keep the preference in memory for the current page session only.
+
+**Consequences:** The production theme survives visits; the demo can switch appearance but resets on refresh and continues to avoid browser-storage persistence.
+
 ## New decision template
 
 Copy this section for future decisions:

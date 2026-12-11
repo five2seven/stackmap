@@ -26,6 +26,9 @@ connection or user-data upload.
 - Service search and filters for status, host, network, and exposure
 - Manual, read-only Portainer discovery with reviewable, create-only imports
 - Portainer preview controls for individual or bulk service selection and target-host assignment
+- Restricted Docker Engine discovery for operator-configured targets, with the same reviewable, create-only import
+- Safe Compose YAML paste or upload that never executes or interpolates the file
+- Light, dark, and system themes, with the preference persisted in production
 - Versioned JSON export of the current server inventory
 - Shared durable inventory in SQLite through the same-origin API
 
@@ -168,6 +171,30 @@ the host directory mounted at `/config` is not writable by container UID/GID `10
 host permissions rather than moving the database into the container. Unsupported migration errors mean
 the image and database versions do not match; use a compatible image or the matching cold backup.
 
+## Import from Docker
+
+StackMap can also read a Docker Engine API directly, for operators who do not run Portainer. Targets are configured server-side with `STACKMAP_DOCKER_TARGETS`, a JSON array of objects with `id`, `name`, `url`, and an optional `token`:
+
+```json
+[
+  { "id": "nas", "name": "NAS Docker", "url": "https://docker.nas.example:2376", "token": "optional-bearer-token" }
+]
+```
+
+`url` must be an HTTPS origin, except that plain HTTP is accepted only for literal loopback (`127.0.0.1` or `::1`). No path, query, fragment, username, or password is allowed in the URL. StackMap does not mount the Docker socket and does not proxy arbitrary Docker requests: it calls only `/info`, `/version`, and `/containers/json?all=true` on each configured target, projects the response onto an allowlist of inventory fields, and never reads environment variables or labels. Tokens stay on the server and are never sent to the browser. A Docker target must expose those read-only endpoints for StackMap; restricting the endpoint further is the operator's responsibility.
+
+In the production UI, open **Import services**, choose the Docker tab, select a configured target, and discover containers. The preview, conflict detection, host assignment, selection, acknowledgement, and create-only import behave the same as Portainer import. The public demo has no Docker integration.
+
+## Import from Compose YAML
+
+Paste a Compose file or upload one in the **Compose YAML** tab. Parsing happens on the server with a restricted YAML schema and never executes, interpolates, or fetches anything from the file. StackMap reads only service names, images, container names, ports, bind mounts, and networks. `environment`, `env_file`, `secrets`, `configs`, `labels`, `command`, and `entrypoint` are ignored, so credentials and secret values are never collected. Unresolved `${...}` values, port ranges, and named volumes are skipped with warnings.
+
+Compose import is create-only and requires reviewing the preview and explicitly acknowledging the confirmation. It records the declared configuration, not live container state.
+
+## Theme
+
+Use the theme control in the header to choose **System**, **Light**, or **Dark**. In production the preference is stored in the browser and restored on later visits; the public demo applies the choice for the current page only and does not persist it.
+
 ## Build from Source
 
 Portainer deployment from the published image is the primary installation method. Developers can build the production container locally:
@@ -180,7 +207,7 @@ cd stackmap
 docker compose up -d --build
 ```
 
-The repository Compose stack uses `http://localhost:8088` and `./config` by default. Set `STACKMAP_PORT`, `STACKMAP_CONFIG_DIR`, or `TZ` in the shell to override these values.
+The repository Compose stack uses `http://localhost:8088` and `./config` by default. Set `STACKMAP_PORT`, `STACKMAP_CONFIG_DIR`, `STACKMAP_PORTAINER_URL`, `STACKMAP_DOCKER_TARGETS`, or `TZ` in the shell to override these values.
 
 For local development (Vite and the Fastify server run together):
 
@@ -200,9 +227,10 @@ Additional validation commands are `npm run lint`, `npm run build`, `npm run tes
 - Scheduled, cloud, incremental, partial, and merge backup or restore are not implemented.
 - The legacy IndexedDB migration workflow is retired. Browser data remains untouched and must be recovered with a compatible older release or an existing JSON export if it was not migrated earlier.
 - There are no user accounts or cloud synchronization.
-- StackMap does not connect directly to Docker engines, mount the Docker socket, or manage containers. Its optional Portainer integration performs only user-initiated, read-only discovery followed by explicit create-only import.
+- StackMap never mounts the Docker socket or manages containers. Its optional Portainer and Docker Engine integrations perform only user-initiated, read-only discovery followed by explicit create-only import, and the Docker integration calls only a fixed set of inventory endpoints.
 - There is no container monitoring, polling, synchronization, background refresh, or automatic discovery or import.
-- Docker Compose import is not supported.
+- SSH, Podman, Proxmox, and Kubernetes discovery are not implemented.
+- Compose import records declared configuration only; it does not deploy, validate, or reconcile a live stack.
 - Markdown export is not available yet.
 - Docker Compose skeleton export is not available yet.
 - Published container images are currently validated for Linux/amd64 only; ARM64 support is not yet validated.

@@ -20,6 +20,9 @@ import { HostManager } from './components/HostManager'
 import { PathMapView } from './components/PathMapView'
 import { PortMapView } from './components/PortMapView'
 import { ServiceForm } from './components/ServiceForm'
+import { ThemeToggle } from './components/ThemeToggle'
+import { useTheme } from './theme/useTheme'
+import type { ThemeStorage } from './theme/theme'
 import { UNASSIGNED_PATH_HOST_FILTER } from './domain/pathMap'
 import { UNASSIGNED_HOST_FILTER } from './domain/portMap'
 
@@ -36,9 +39,10 @@ export interface AppProps {
   backupClient?: ServerBackupClient
   mode?: 'production' | 'demo'
   DiscoveryPanel?: ComponentType<{ hosts: Host[]; services: Service[]; onImported: () => Promise<void> }>
+  themeStorage?: ThemeStorage
 }
 
-function App({ repository, backupClient, mode = 'production', DiscoveryPanel }: AppProps) {
+function App({ repository, backupClient, mode = 'production', DiscoveryPanel, themeStorage }: AppProps) {
   const [services, setServices] = useState<Service[]>([])
   const [hosts, setHosts] = useState<Host[]>([])
   const [filters, setFilters] = useState(DEFAULT_FILTERS)
@@ -62,6 +66,7 @@ function App({ repository, backupClient, mode = 'production', DiscoveryPanel }: 
   const returnFocusToMap = useRef<'port-map' | 'path-map' | null>(null)
   const isDemo = mode === 'demo'
   const inventoryLabel = isDemo ? 'demo inventory' : 'server inventory'
+  const theme = useTheme({ persist: !isDemo, storage: themeStorage })
 
   async function refresh() {
     const data = await repository.getAll()
@@ -309,6 +314,7 @@ function App({ repository, backupClient, mode = 'production', DiscoveryPanel }: 
           <h1>StackMap</h1>
         </div>
         <div className="header-actions">
+          <ThemeToggle preference={theme.preference} onChange={theme.setPreference} />
           <button className="button ghost" type="button" onClick={() => setShowHosts(true)}>
             Manage hosts
           </button>
