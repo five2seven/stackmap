@@ -19,9 +19,9 @@
     "test:all": "npm run lint && npm test && npm run build && npm run test:e2e"
   },
   "dependencies": {
-    "@fastify/static": "^10.1.2",
+    "@fastify/static": "^10.1.12",
     "better-sqlite3": "^12.11.1",
-    "fastify": "^5.11.2",
+    "fastify": "^5.12.9",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "yaml": "2.9.1"
@@ -51,6 +51,11 @@
     "wrangler": "^4.115.0"
   },
   "overrides": {
-    "brace-expansion": "5.0.9"
+    "ajv": {
+      "fast-uri": "3.1.9"
+    },
+    "@fastify/ajv-compiler": {
+      "fast-uri": "3.1.9"
+    }
   }
 }
