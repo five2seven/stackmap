@@ -104,7 +104,7 @@ services:
       name: 'jellyfin',
       containerName: 'jellyfin',
       dockerImage: 'jellyfin/jellyfin:10.9',
-      status: 'active',
+      status: 'planned',
       network: 'frontend',
       networkOptions: ['frontend'],
       exposure: 'unknown',

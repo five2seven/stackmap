@@ -210,7 +210,7 @@ function mapComposeService(sourceService: string, value: unknown, timestamp: str
     dockerImage: image,
     description: '',
     applicationUrl: '',
-    status: 'active',
+    status: 'planned',
     hostId: '',
     internalUrl: '',
     ports: ports.ports,

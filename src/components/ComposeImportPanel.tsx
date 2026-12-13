@@ -114,7 +114,7 @@ export function ComposeImportPanel({ hosts, services, onImported }: Props) {
         <div className="form-actions"><button className="button primary" type="button" disabled={!yamlText.trim() || busy} onClick={buildPreview}>{busy ? 'Parsing…' : 'Build preview'}</button><button className="button ghost" type="button" disabled={busy} onClick={() => void cancel()}>Cancel</button></div>
       </>}
       {displayedPreview && <div className="portainer-preview">
-        <p><strong>{displayedPreview.services.length} Compose services</strong>. Inventory revision {displayedPreview.expectedInventoryRevision}. No changes have been made.</p>
+        <p><strong>{displayedPreview.services.length} Compose services</strong>. Inventory revision {displayedPreview.expectedInventoryRevision}. No changes have been made. These are declared Compose records, not live container state.</p>
         <div className="portainer-bulk-actions">
           <label className="portainer-service-select"><input type="checkbox" checked={allSelected} disabled={!importableServiceIds.length || busy} onChange={(event) => setSelectedServices(event.target.checked ? importableServiceIds : [])} />Select all services</label>
         </div>
