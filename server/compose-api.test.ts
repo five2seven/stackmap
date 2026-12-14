@@ -141,6 +141,23 @@ describe('Compose discovery API', () => {
     expect(duplicateImport.json().error).toMatchObject({ code: 'COMPOSE_ALREADY_EXISTS' })
   })
 
+  it('returns 503 when concurrent previews reach capacity and recovers after a cancel', async () => {
+    const app = await fixture()
+    const tokens: string[] = []
+    for (let index = 0; index < 8; index += 1) {
+      const response = await app.inject({ method: 'POST', url: '/api/v1/compose/previews', payload: { yaml: compose() } })
+      expect(response.statusCode).toBe(200)
+      tokens.push(response.json().data.previewToken)
+    }
+
+    const limited = await app.inject({ method: 'POST', url: '/api/v1/compose/previews', payload: { yaml: compose() } })
+    expect(limited.statusCode).toBe(503)
+    expect(limited.json().error).toMatchObject({ code: 'COMPOSE_CAPACITY' })
+
+    expect((await app.inject({ method: 'DELETE', url: `/api/v1/compose/previews/${encodeURIComponent(tokens[0])}` })).statusCode).toBe(200)
+    expect((await app.inject({ method: 'POST', url: '/api/v1/compose/previews', payload: { yaml: compose() } })).statusCode).toBe(200)
+  })
+
   it('cancels previews explicitly and rejects unknown tokens', async () => {
     const app = await fixture()
     const preview = (await app.inject({ method: 'POST', url: '/api/v1/compose/previews', payload: { yaml: compose() } })).json().data

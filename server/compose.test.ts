@@ -225,6 +225,18 @@ services:
     }
   })
 
+  it('bounds projected data from oversized values and aliased repetition', () => {
+    expect(codeOf(() => parseComposeInventory(`services:\n  app:\n    image: ${'x'.repeat(4097)}`))).toBe('COMPOSE_YAML_TOO_LARGE')
+
+    const longHost = `/${'h'.repeat(4000)}`
+    const longContainer = `/${'c'.repeat(4000)}`
+    const mounts = Array.from({ length: 40 }, (_, index) => `      - ${longHost}${index}:${longContainer}${index}`).join('\n')
+    const aliased = Array.from({ length: 30 }, (_, index) => `  s${index}:\n    image: example/app:1\n    volumes: *shared`).join('\n')
+    const amplified = `services:\n  seed:\n    image: example/seed:1\n    volumes: &shared\n${mounts}\n${aliased}`
+    expect(Buffer.byteLength(amplified)).toBeLessThan(512 * 1024)
+    expect(codeOf(() => parseComposeInventory(amplified))).toBe('COMPOSE_YAML_TOO_LARGE')
+  })
+
   it('rejects unsafe, malformed, or oversized YAML with stable codes', () => {
     expect(codeOf(() => parseComposeInventory('   '))).toBe('COMPOSE_YAML_REQUIRED')
     expect(codeOf(() => parseComposeInventory('services: ['))).toBe('COMPOSE_YAML_INVALID')
@@ -383,6 +395,22 @@ services:
     const next = service.preview('services:\n  app:\n    image: example/app:1\n')
     expect(codeOf(() => service.confirm(next.previewToken, next.expectedInventoryRevision + 1, next.services))).toBe('COMPOSE_PREVIEW_INVALID')
     expect(repository.listServices()).toEqual([])
+  })
+
+  it('caps concurrent previews and frees capacity on cancel or expiry', () => {
+    let now = 1_000
+    const { service } = fixture({ now: () => now, ttlMs: 100 })
+    const document = 'services:\n  app:\n    image: example/app:1\n'
+    const active = Array.from({ length: 8 }, () => service.preview(document))
+
+    expect(codeOf(() => service.preview(document))).toBe('COMPOSE_CAPACITY')
+
+    service.cancelPreview(active[0].previewToken)
+    expect(() => service.preview(document)).not.toThrow()
+    expect(codeOf(() => service.preview(document))).toBe('COMPOSE_CAPACITY')
+
+    now += 100
+    expect(() => service.preview(document)).not.toThrow()
   })
 
   it('rejects unknown target hosts before parsing the file', () => {

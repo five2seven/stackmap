@@ -35,9 +35,10 @@ export function registerComposeApi(app: FastifyInstance, service: ComposePreview
 
 export function composeApiError(error: unknown) {
   if (!(error instanceof ComposeError)) return undefined
-  const status = error.code === 'COMPOSE_PREVIEW_INVALID' || error.code === 'COMPOSE_PREVIEW_STALE' || error.code === 'COMPOSE_ALREADY_EXISTS' ? 409
-    : error.code.includes('INVALID') || error.code.includes('REQUIRED') || error.code.includes('EMPTY') || error.code.includes('TOO_LARGE') ? 400
-      : 502
+  const status = error.code === 'COMPOSE_CAPACITY' ? 503
+    : error.code === 'COMPOSE_PREVIEW_INVALID' || error.code === 'COMPOSE_PREVIEW_STALE' || error.code === 'COMPOSE_ALREADY_EXISTS' ? 409
+      : error.code.includes('INVALID') || error.code.includes('REQUIRED') || error.code.includes('EMPTY') || error.code.includes('TOO_LARGE') ? 400
+        : 502
   return { status, code: error.code, message: error.message }
 }
 

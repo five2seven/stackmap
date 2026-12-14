@@ -14,6 +14,10 @@ const PREVIEW_TTL_MS = 5 * 60 * 1000
 const MAX_YAML_BYTES = 512 * 1024
 const MAX_SERVICES = 200
 const MAX_ALIASES = 100
+const CAPACITY = 8
+const MAX_TEXT_LENGTH = 4096
+const MAX_WARNING_SNIPPET = 120
+const MAX_PROJECTED_BYTES = 8 * 1024 * 1024
 const IDENTIFIER = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$/
 
 export interface ComposeWarning { code: string; message: string }
@@ -72,7 +76,12 @@ export function parseComposeInventory(text: string): ComposeServiceCandidate[] {
   if (!names.length) throw new ComposeError('COMPOSE_YAML_EMPTY', 'The Compose YAML does not define any services.')
   if (names.length > MAX_SERVICES) throw new ComposeError('COMPOSE_YAML_TOO_LARGE', `The Compose YAML defines more than ${MAX_SERVICES} services.`)
   const timestamp = new Date().toISOString()
-  return names.map((name) => mapComposeService(name, services[name], timestamp))
+  const budget: ProjectionBudget = { remaining: MAX_PROJECTED_BYTES }
+  return names.map((name) => {
+    const candidate = mapComposeService(name, services[name], timestamp)
+    chargeProjection(budget, candidate)
+    return candidate
+  })
 }
 
 export class ComposePreviewService {
@@ -87,6 +96,9 @@ export class ComposePreviewService {
 
   preview(yaml: string, hostId?: string): ComposePreview {
     this.cleanup()
+    if (this.previews.size >= CAPACITY) {
+      throw new ComposeError('COMPOSE_CAPACITY', 'Too many Compose previews are active. Retry after an existing preview expires or is cancelled.')
+    }
     const inventory = this.snapshot()
     if (hostId !== undefined && hostId !== '' && !inventory.hosts.some(({ id }) => id === hostId)) {
       throw new ComposeError('COMPOSE_SELECTION_INVALID', 'The selected target host does not exist.')
@@ -184,14 +196,15 @@ function mapComposeService(sourceService: string, value: unknown, timestamp: str
     })
   }
 
-  const image = typeof definition.image === 'string' ? definition.image.trim() : ''
+  const rawImage = typeof definition.image === 'string' ? definition.image.trim() : ''
+  const image = rawImage ? boundedText(rawImage) : ''
   const build = definition.build !== undefined
   if (!image) {
     if (build) warnings.push({ code: 'BUILD_ONLY', message: 'This service builds from a local context; no image is recorded.' })
     else conflicts.push({ code: 'IMAGE_MISSING', message: 'Compose does not define an image for this service.', blocking: true })
   }
   const containerName = typeof definition.container_name === 'string' && definition.container_name.trim()
-    ? definition.container_name.trim()
+    ? boundedText(definition.container_name.trim())
     : sourceService
   if (containerName.length > 255) conflicts.push({ code: 'CONTAINER_NAME_INVALID', message: 'The container name is too long.', blocking: true })
 
@@ -250,7 +263,7 @@ function parsePort(value: unknown, warnings: ComposeWarning[]): { hostPort?: num
   if (typeof value === 'string') {
     const trimmed = value.trim()
     if (!trimmed) return undefined
-    if (/[{}]|\$\{/.test(trimmed)) { warnings.push({ code: 'PORT_INTERPOLATION_SKIPPED', message: `Skipped unresolved port value ${trimmed}.` }); return undefined }
+    if (/[{}]|\$\{/.test(trimmed)) { warnings.push({ code: 'PORT_INTERPOLATION_SKIPPED', message: `Skipped unresolved port value ${snippet(trimmed)}.` }); return undefined }
     const protocolSuffix = /\/(tcp|udp|sctp)$/i.exec(trimmed)
     const protocol = protocolSuffix ? normalizeProtocol(protocolSuffix[1], warnings) : 'tcp'
     const body = protocolSuffix ? trimmed.slice(0, protocolSuffix.index) : trimmed
@@ -259,12 +272,12 @@ function parsePort(value: unknown, warnings: ComposeWarning[]): { hostPort?: num
     const hostIp = ipv6 ? ipv6[1] : parts.length === 3 ? parts[0] : ''
     const hostPart = parts.length === 3 ? parts[1] : parts.length === 2 ? parts[0] : undefined
     const containerPart = parts.length === 3 ? parts[2] : parts.length === 2 ? parts[1] : parts[0]
-    if (parts.length > 3) { warnings.push({ code: 'PORT_SKIPPED', message: `Skipped unsupported port mapping ${trimmed}.` }); return undefined }
+    if (parts.length > 3) { warnings.push({ code: 'PORT_SKIPPED', message: `Skipped unsupported port mapping ${snippet(trimmed)}.` }); return undefined }
     const containerPort = parsePortNumber(containerPart)
-    if (containerPort === undefined) { warnings.push({ code: 'PORT_SKIPPED', message: `Skipped port mapping ${trimmed} without a valid container port.` }); return undefined }
-    if (hostPart !== undefined && /-/.test(hostPart)) { warnings.push({ code: 'PORT_RANGE_SKIPPED', message: `Skipped port range ${trimmed}.` }); return undefined }
+    if (containerPort === undefined) { warnings.push({ code: 'PORT_SKIPPED', message: `Skipped port mapping ${snippet(trimmed)} without a valid container port.` }); return undefined }
+    if (hostPart !== undefined && /-/.test(hostPart)) { warnings.push({ code: 'PORT_RANGE_SKIPPED', message: `Skipped port range ${snippet(trimmed)}.` }); return undefined }
     const hostPort = hostPart === undefined ? undefined : parsePortNumber(hostPart)
-    if (hostPart !== undefined && hostPort === undefined) { warnings.push({ code: 'PORT_SKIPPED', message: `Skipped port mapping ${trimmed} with an invalid host port.` }); return undefined }
+    if (hostPart !== undefined && hostPort === undefined) { warnings.push({ code: 'PORT_SKIPPED', message: `Skipped port mapping ${snippet(trimmed)} with an invalid host port.` }); return undefined }
     return { ...(hostPort === undefined ? {} : { hostPort }), containerPort, protocol, hostIp }
   }
   const mapping = record(value)
@@ -295,7 +308,7 @@ function normalizeProtocol(value: unknown, warnings: ComposeWarning[]): Inventor
   if (value === undefined || value === null || value === '') return 'tcp'
   const normalized = typeof value === 'string' ? value.toLowerCase() : ''
   if (normalized === 'tcp' || normalized === 'udp') return normalized
-  warnings.push({ code: 'PROTOCOL_UNSUPPORTED', message: `Mapped unsupported protocol ${String(value)} to unknown.` })
+  warnings.push({ code: 'PROTOCOL_UNSUPPORTED', message: `Mapped unsupported protocol ${snippet(String(value))} to unknown.` })
   return 'unknown'
 }
 
@@ -313,17 +326,17 @@ function parseVolumes(value: unknown, warnings: ComposeWarning[]): InventoryPath
 function parseVolume(value: unknown, warnings: ComposeWarning[]): { hostPath: string; containerPath: string; readOnly: boolean } | undefined {
   if (typeof value === 'string') {
     const trimmed = value.trim()
-    if (!trimmed || /\$\{/.test(trimmed)) { warnings.push({ code: 'VOLUME_SKIPPED', message: `Skipped unresolved volume value ${trimmed || '(blank)'}.` }); return undefined }
+    if (!trimmed || /\$\{/.test(trimmed)) { warnings.push({ code: 'VOLUME_SKIPPED', message: `Skipped unresolved volume value ${snippet(trimmed) || '(blank)'}.` }); return undefined }
     const parts = trimmed.split(':')
     if (parts.length >= 3 && /^[a-zA-Z]$/.test(parts[0])) parts.splice(0, 2, `${parts[0]}:${parts[1]}`)
-    if (parts.length < 2) { warnings.push({ code: 'VOLUME_SKIPPED', message: `Skipped anonymous volume ${trimmed}.` }); return undefined }
-    if (parts.length > 3) { warnings.push({ code: 'VOLUME_SKIPPED', message: `Skipped unsupported volume mapping ${trimmed}.` }); return undefined }
+    if (parts.length < 2) { warnings.push({ code: 'VOLUME_SKIPPED', message: `Skipped anonymous volume ${snippet(trimmed)}.` }); return undefined }
+    if (parts.length > 3) { warnings.push({ code: 'VOLUME_SKIPPED', message: `Skipped unsupported volume mapping ${snippet(trimmed)}.` }); return undefined }
     return mapVolume(parts[0], parts[1], parts[2]?.split(',').includes('ro') ?? false, warnings)
   }
   const mapping = record(value)
   if (!mapping || Array.isArray(value)) { warnings.push({ code: 'VOLUME_SKIPPED', message: 'Skipped a volumes entry that is not a string or mapping.' }); return undefined }
   const type = typeof mapping.type === 'string' ? mapping.type : 'volume'
-  if (type !== 'bind') { warnings.push({ code: 'VOLUME_SKIPPED', message: `Skipped ${type || 'unknown'} volume at ${typeof mapping.target === 'string' ? mapping.target : 'unknown destination'}.` }); return undefined }
+  if (type !== 'bind') { warnings.push({ code: 'VOLUME_SKIPPED', message: `Skipped ${snippet(type) || 'unknown'} volume at ${typeof mapping.target === 'string' ? snippet(mapping.target) : 'unknown destination'}.` }); return undefined }
   return mapVolume(mapping.source, mapping.target, mapping.read_only === true, warnings)
 }
 
@@ -332,11 +345,13 @@ function mapVolume(source: unknown, containerPath: unknown, readOnly: boolean, w
     warnings.push({ code: 'VOLUME_SKIPPED', message: 'Skipped a bind mount without a source and absolute container path.' })
     return undefined
   }
-  if (!isBindSource(source.trim())) {
-    warnings.push({ code: 'VOLUME_SKIPPED', message: `Skipped named volume ${source.trim()}; only bind mounts are imported.` })
+  const hostPath = boundedText(source.trim())
+  const normalizedContainerPath = boundedText(containerPath)
+  if (!isBindSource(hostPath)) {
+    warnings.push({ code: 'VOLUME_SKIPPED', message: `Skipped named volume ${snippet(hostPath)}; only bind mounts are imported.` })
     return undefined
   }
-  return { hostPath: source.trim(), containerPath, readOnly }
+  return { hostPath, containerPath: normalizedContainerPath, readOnly }
 }
 
 function isBindSource(source: string): boolean {
@@ -346,11 +361,11 @@ function isBindSource(source: string): boolean {
 function parseNetworks(value: unknown): string[] {
   if (value === undefined) return []
   if (Array.isArray(value)) {
-    return [...new Set(value.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())).map((item) => item.trim()))].sort()
+    return [...new Set(value.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())).map((item) => boundedText(item.trim())))].sort()
   }
   const mapping = record(value)
   if (!mapping) throw new ComposeError('COMPOSE_YAML_INVALID', 'A Compose networks field must be a list or mapping.')
-  return Object.keys(mapping).sort()
+  return Object.keys(mapping).map(boundedText).sort()
 }
 
 function addInventoryConflicts(service: ComposeServiceCandidate, inventory: InventorySnapshot) {
@@ -448,6 +463,38 @@ function isLoopbackAddress(value: string): boolean {
   // An omitted host IP binds every interface, so it is not a loopback-only
   // publication. Only an explicit loopback address keeps exposure local.
   return value === '127.0.0.1' || value === '::1' || value === '[::1]' || value === 'localhost'
+}
+
+interface ProjectionBudget {
+  remaining: number
+}
+
+/**
+ * Caps a single projected value. Compose text is already size-limited, but an
+ * aliased value can appear in many candidates, so each field also stays small.
+ */
+function boundedText(value: string): string {
+  if (value.length > MAX_TEXT_LENGTH) {
+    throw new ComposeError('COMPOSE_YAML_TOO_LARGE', `A Compose value exceeds ${MAX_TEXT_LENGTH} characters.`)
+  }
+  return value
+}
+
+/** Keeps untrusted YAML values out of warning text at unbounded length. */
+function snippet(value: string): string {
+  return value.length > MAX_WARNING_SNIPPET ? `${value.slice(0, MAX_WARNING_SNIPPET - 3)}...` : value
+}
+
+/**
+ * Bounds the total projected inventory, not just the input text. YAML aliases
+ * can repeat a value across many services, so the serialized candidate size is
+ * charged against one budget for the whole preview.
+ */
+function chargeProjection(budget: ProjectionBudget, candidate: ComposeServiceCandidate): void {
+  budget.remaining -= Buffer.byteLength(JSON.stringify(candidate), 'utf8')
+  if (budget.remaining < 0) {
+    throw new ComposeError('COMPOSE_YAML_TOO_LARGE', 'The Compose YAML projects too much inventory data.')
+  }
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
