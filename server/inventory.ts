@@ -9,11 +9,29 @@ export const hostTypes = [
   'unknown',
 ] as const
 export const portProtocols = ['tcp', 'udp', 'both', 'unknown'] as const
+export const observationSources = ['sync', 'manual', 'legacy'] as const
+export const portObservations = ['observed', 'none', 'unknown'] as const
+export const mountObservations = ['bind', 'named-volume', 'none', 'secret-only', 'unknown'] as const
+export const networkObservations = ['observed', 'host', 'none', 'unknown'] as const
 
 export type ServiceStatus = (typeof serviceStatuses)[number]
 export type Exposure = (typeof exposures)[number]
 export type HostType = (typeof hostTypes)[number]
 export type PortProtocol = (typeof portProtocols)[number]
+export type ObservationSource = (typeof observationSources)[number]
+export type PortObservation = (typeof portObservations)[number]
+export type MountObservation = (typeof mountObservations)[number]
+export type NetworkObservation = (typeof networkObservations)[number]
+
+export interface ServiceObservation {
+  source: ObservationSource
+  containerPresent: boolean
+  ports: PortObservation
+  mounts: MountObservation
+  network: NetworkObservation
+  lastSeenAt?: string
+  updatedAt: string
+}
 
 export interface InventoryHost {
   id: string
@@ -62,6 +80,7 @@ export interface InventoryService {
   revision: number
   createdAt: string
   updatedAt: string
+  observation?: ServiceObservation
 }
 
 export type NewInventoryHost = Omit<InventoryHost, 'revision'>

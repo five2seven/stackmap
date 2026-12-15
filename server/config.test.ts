@@ -60,8 +60,32 @@ describe('loadConfig', () => {
   })
 })
 
-describe('parseDockerTargets', () => {
-  it('accepts HTTPS targets with optional tokens and trims names', () => {
+describe('Portainer reconciliation configuration', () => {
+  it('is opt-in and defaults to five minutes', () => {
+    expect(loadConfig({}).portainerSync).toEqual({ enabled: false, intervalMs: 300_000 })
+  })
+
+  it('accepts an enabled sync with an origin, token, and bounded interval', () => {
+    const config = loadConfig({
+      STACKMAP_PORTAINER_URL: 'https://portainer.example',
+      STACKMAP_PORTAINER_TOKEN: ' server-token ',
+      STACKMAP_PORTAINER_SYNC_ENABLED: 'true',
+      STACKMAP_PORTAINER_SYNC_INTERVAL_MS: '60000',
+    })
+    expect(config.portainerSync).toEqual({ enabled: true, token: 'server-token', intervalMs: 60_000 })
+  })
+
+  it('fails closed for missing credentials or invalid sync settings', () => {
+    expect(() => loadConfig({ STACKMAP_PORTAINER_SYNC_ENABLED: 'true' })).toThrow(/requires/)
+    expect(() => loadConfig({ STACKMAP_PORTAINER_URL: 'https://portainer.example', STACKMAP_PORTAINER_SYNC_ENABLED: 'true' })).toThrow(/requires/)
+    expect(() => loadConfig({ STACKMAP_PORTAINER_SYNC_ENABLED: 'yes' })).toThrow(/true or false/)
+    expect(() => loadConfig({ STACKMAP_PORTAINER_SYNC_INTERVAL_MS: '1000' })).toThrow(/INTERVAL/)
+    expect(() => loadConfig({ STACKMAP_PORTAINER_SYNC_INTERVAL_MS: '86400001' })).toThrow(/INTERVAL/)
+    expect(() => loadConfig({ STACKMAP_PORTAINER_TOKEN: 'x'.repeat(4097) })).toThrow(/TOKEN/)
+  })
+})
+
+describe('parseDockerTargets', () => {  it('accepts HTTPS targets with optional tokens and trims names', () => {
     const targets = parseDockerTargets(JSON.stringify([
       { id: 'lab', name: ' Docker lab ', url: 'https://docker.example:2376/', token: 'server-secret' },
       { id: 'local', name: 'Local', url: 'http://127.0.0.1:2375' },

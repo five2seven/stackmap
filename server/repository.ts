@@ -10,6 +10,7 @@ import {
   type InventoryService,
   type NewInventoryHost,
   type NewInventoryService,
+  type ServiceObservation,
 } from './inventory.js'
 
 type HostRow = {
@@ -56,6 +57,9 @@ export class PortainerImportConflictError extends Error {
 export class ComposeImportConflictError extends Error {
   constructor(public readonly code: 'COMPOSE_PREVIEW_STALE' | 'COMPOSE_ALREADY_EXISTS') { super(code) }
 }
+export class PortainerSyncConflictError extends Error {
+  constructor(public readonly code: 'PORTAINER_SYNC_STALE' | 'PORTAINER_SYNC_CONFLICT') { super(code) }
+}
 export interface InventorySnapshot {
   revision: number
   hosts: InventoryHost[]
@@ -83,6 +87,67 @@ export interface ComposeImportSelection {
 export interface ComposeImportResult {
   inventoryRevision: number
   serviceIds: string[]
+}
+
+export interface PortainerSyncRecord {
+  environmentId: number
+  identity: string
+  containerId: string
+  serviceId?: string
+  observed: string
+  lastSeenAt: string
+  missingSince?: string
+}
+
+export interface PortainerSyncState {
+  lastAttemptAt?: string
+  lastSuccessAt?: string
+  lastError: string
+  consecutiveFailures: number
+  nextAttemptAt?: string
+  summary: Record<string, number>
+}
+
+export interface PortainerSyncHostSelection {
+  environmentId: number
+  hostId?: string
+  host?: NewInventoryHost
+}
+
+export interface PortainerSyncServiceSelection {
+  environmentId: number
+  identity: string
+  containerId: string
+  serviceId?: string
+  create?: NewInventoryService
+  update?: { service: Omit<InventoryService, 'revision'>; expectedRevision: number }
+  observed: string
+}
+
+export interface PortainerSyncPlan {
+  origin: string
+  expectedRevision: number
+  attemptedAt: string
+  nextAttemptAt: string
+  hosts: PortainerSyncHostSelection[]
+  services: PortainerSyncServiceSelection[]
+  observations: PortainerSyncObservation[]
+  missing: Array<{ environmentId: number; identity: string }>
+  summary: Record<string, number>
+}
+
+export type PortainerSyncObservation = Omit<NonNullable<InventoryService['observation']>, 'updatedAt'> & { serviceId: string }
+
+export interface PortainerSyncApplyResult {
+  inventoryRevision: number
+  summary: Record<string, number>
+}
+
+export interface PortainerSyncFailure {
+  attemptedAt: string
+  error: string
+  consecutiveFailures: number
+  nextAttemptAt: string
 }
 export type PortainerImportStage = 'source' | 'host' | 'service' | 'children' | 'binding' | 'revision'
 
@@ -226,6 +291,196 @@ export class SqliteInventoryRepository {
       `).run(String(nextRevision), storedValue)
       if (updated.changes !== 1) throw new ComposeImportConflictError('COMPOSE_PREVIEW_STALE')
       return { inventoryRevision: nextRevision, serviceIds: selection.services.map((service) => service.id) }
+    })()
+  }
+
+  portainerSyncRecords(origin: string): PortainerSyncRecord[] {
+    const rows = this.connection.prepare(`
+      SELECT environment_id, identity, container_id, service_id, observed_json, last_seen_at, missing_since
+      FROM portainer_sync_services WHERE origin = ? ORDER BY environment_id, identity
+    `).all(origin) as Array<{
+      environment_id: number; identity: string; container_id: string; service_id: string | null
+      observed_json: string; last_seen_at: string; missing_since: string | null
+    }>
+    return rows.map((row) => ({
+      environmentId: row.environment_id,
+      identity: row.identity,
+      containerId: row.container_id,
+      ...(row.service_id ? { serviceId: row.service_id } : {}),
+      observed: row.observed_json,
+      lastSeenAt: row.last_seen_at,
+      ...(row.missing_since ? { missingSince: row.missing_since } : {}),
+    }))
+  }
+
+  portainerSyncState(origin: string): PortainerSyncState | undefined {
+    const row = this.connection.prepare(`
+      SELECT last_attempt_at, last_success_at, last_error, consecutive_failures, next_attempt_at, summary_json
+      FROM portainer_sync_state WHERE origin = ?
+    `).get(origin) as {
+      last_attempt_at: string | null; last_success_at: string | null; last_error: string
+      consecutive_failures: number; next_attempt_at: string | null; summary_json: string
+    } | undefined
+    if (!row) return undefined
+    return {
+      ...(row.last_attempt_at ? { lastAttemptAt: row.last_attempt_at } : {}),
+      ...(row.last_success_at ? { lastSuccessAt: row.last_success_at } : {}),
+      lastError: row.last_error,
+      consecutiveFailures: row.consecutive_failures,
+      ...(row.next_attempt_at ? { nextAttemptAt: row.next_attempt_at } : {}),
+      summary: parseSummary(row.summary_json),
+    }
+  }
+
+  recordPortainerSyncFailure(origin: string, failure: PortainerSyncFailure): void {
+    this.connection.prepare(`
+      INSERT INTO portainer_sync_state (origin, last_attempt_at, last_error, consecutive_failures, next_attempt_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(origin) DO UPDATE SET
+        last_attempt_at = excluded.last_attempt_at,
+        last_error = excluded.last_error,
+        consecutive_failures = excluded.consecutive_failures,
+        next_attempt_at = excluded.next_attempt_at
+    `).run(origin, failure.attemptedAt, failure.error, failure.consecutiveFailures, failure.nextAttemptAt)
+  }
+
+  applyPortainerSync(plan: PortainerSyncPlan): PortainerSyncApplyResult {
+    for (const host of plan.hosts) {
+      if (host.host) validateHost(host.host)
+      else if (!host.hostId) throw new InventoryValidationError('A sync host selection requires an existing or new host')
+    }
+    for (const item of plan.services) {
+      if (item.create) validateService(item.create)
+      if (item.update) {
+        validateService(item.update.service)
+        validateRevision(item.update.expectedRevision)
+      }
+    }
+    return this.connection.transaction(() => {
+      const { revision, storedValue } = this.readInventoryRevision()
+      if (revision !== plan.expectedRevision) throw new PortainerSyncConflictError('PORTAINER_SYNC_STALE')
+      const sourceAt = plan.attemptedAt
+      this.connection.prepare(`
+        INSERT INTO portainer_sources (origin, created_at, last_imported_at) VALUES (?, ?, ?)
+        ON CONFLICT(origin) DO UPDATE SET last_imported_at = excluded.last_imported_at
+      `).run(plan.origin, sourceAt, sourceAt)
+      const sourceId = this.connection.prepare('SELECT id FROM portainer_sources WHERE origin = ?').pluck().get(plan.origin) as number
+
+      let inventoryChanged = false
+      const hostExists = this.connection.prepare('SELECT 1 FROM hosts WHERE id = ?')
+      const insertHost = this.connection.prepare(`
+        INSERT INTO hosts (id, name, type, ip_address, operating_system, notes, revision, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+      `)
+      const bindHost = this.connection.prepare(`
+        INSERT INTO portainer_host_bindings (source_id, environment_id, host_id, imported_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT(source_id, environment_id) DO UPDATE SET host_id = excluded.host_id, imported_at = excluded.imported_at
+      `)
+      for (const item of plan.hosts) {
+        let hostId = item.hostId
+        if (item.host) {
+          insertHost.run(item.host.id, item.host.name, item.host.type, item.host.ipAddress, item.host.operatingSystem, item.host.notes, item.host.createdAt, item.host.updatedAt)
+          hostId = item.host.id
+          inventoryChanged = true
+        }
+        if (!hostId || !hostExists.get(hostId)) throw new InventoryValidationError('Selected sync host does not exist')
+        bindHost.run(sourceId, item.environmentId, hostId, sourceAt)
+      }
+
+      const bindContainer = this.connection.prepare(`
+        INSERT INTO portainer_container_bindings (source_id, environment_id, container_id, service_id, imported_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(source_id, environment_id, container_id) DO UPDATE
+        SET service_id = excluded.service_id, imported_at = excluded.imported_at
+      `)
+      const recordContainer = this.connection.prepare(`
+        INSERT INTO portainer_sync_services
+          (origin, environment_id, identity, container_id, service_id, observed_json, last_seen_at, missing_since)
+        VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+        ON CONFLICT(origin, environment_id, identity) DO UPDATE SET
+          container_id = excluded.container_id,
+          service_id = excluded.service_id,
+          observed_json = excluded.observed_json,
+          last_seen_at = excluded.last_seen_at,
+          missing_since = NULL
+      `)
+      for (const item of plan.services) {
+        if (item.create) {
+          this.insertService(item.create)
+          this.replaceServiceChildren(item.create)
+          inventoryChanged = true
+        } else if (item.update) {
+          const { service, expectedRevision } = item.update
+          const updated = this.connection.prepare(`
+            UPDATE services SET
+              name = ?, container_name = ?, docker_image = ?, description = ?, application_url = ?,
+              status = ?, host_id = ?, internal_url = ?, network = ?, exposure = ?, notes = ?,
+              revision = revision + 1, updated_at = ?
+            WHERE id = ? AND revision = ?
+          `).run(
+            service.name, service.containerName, service.dockerImage, service.description, service.applicationUrl,
+            service.status, service.hostId ?? null, service.internalUrl, service.network, service.exposure,
+            service.notes, service.updatedAt, service.id, expectedRevision,
+          )
+          if (updated.changes !== 1) throw new PortainerSyncConflictError('PORTAINER_SYNC_STALE')
+          this.replaceServiceChildren(service)
+          inventoryChanged = true
+        }
+        const serviceId = item.create?.id ?? item.update?.service.id ?? item.serviceId
+        if (!serviceId) throw new InventoryValidationError('A sync service entry requires a service identity')
+        bindContainer.run(sourceId, item.environmentId, item.containerId, serviceId, sourceAt)
+        recordContainer.run(plan.origin, item.environmentId, item.identity, item.containerId, serviceId, item.observed, sourceAt)
+      }
+
+      const upsertObservation = this.connection.prepare(`
+        INSERT INTO service_observations
+          (service_id, source, container_present, ports, mounts, network, last_seen_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(service_id) DO UPDATE SET
+          source = excluded.source,
+          container_present = excluded.container_present,
+          ports = excluded.ports,
+          mounts = excluded.mounts,
+          network = excluded.network,
+          last_seen_at = excluded.last_seen_at,
+          updated_at = excluded.updated_at
+      `)
+      for (const item of plan.observations) {
+        upsertObservation.run(
+          item.serviceId, item.source, item.containerPresent ? 1 : 0, item.ports, item.mounts, item.network,
+          item.lastSeenAt ?? null, plan.attemptedAt,
+        )
+      }
+
+      const markMissing = this.connection.prepare(`
+        UPDATE portainer_sync_services SET missing_since = COALESCE(missing_since, ?)
+        WHERE origin = ? AND environment_id = ? AND identity = ?
+      `)
+      for (const item of plan.missing) markMissing.run(sourceAt, plan.origin, item.environmentId, item.identity)
+
+      this.connection.prepare(`
+        INSERT INTO portainer_sync_state
+          (origin, last_attempt_at, last_success_at, last_error, consecutive_failures, next_attempt_at, summary_json)
+        VALUES (?, ?, ?, '', 0, ?, ?)
+        ON CONFLICT(origin) DO UPDATE SET
+          last_attempt_at = excluded.last_attempt_at,
+          last_success_at = excluded.last_success_at,
+          last_error = '',
+          consecutive_failures = 0,
+          next_attempt_at = excluded.next_attempt_at,
+          summary_json = excluded.summary_json
+      `).run(plan.origin, plan.attemptedAt, plan.attemptedAt, plan.nextAttemptAt, JSON.stringify(plan.summary))
+
+      let nextRevision = revision
+      if (inventoryChanged) {
+        if (revision === Number.MAX_SAFE_INTEGER) throw new Error('Inventory revision cannot be incremented safely')
+        nextRevision = revision + 1
+        const updated = this.connection.prepare(`
+          UPDATE application_metadata SET value = ? WHERE key = 'inventory_revision' AND value = ?
+        `).run(String(nextRevision), storedValue)
+        if (updated.changes !== 1) throw new PortainerSyncConflictError('PORTAINER_SYNC_STALE')
+      }
+      return { inventoryRevision: nextRevision, summary: plan.summary }
     })()
   }
 
@@ -540,6 +795,7 @@ export class SqliteInventoryRepository {
     const dependencyIds = this.connection.prepare(`
       SELECT dependency_id FROM service_dependencies WHERE service_id = ? ORDER BY position
     `).pluck().all(row.id) as string[]
+    const observation = this.observationFor(row.id)
     return {
       id: row.id,
       name: row.name,
@@ -564,6 +820,28 @@ export class SqliteInventoryRepository {
       notes: row.notes,
       revision: row.revision,
       createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      ...(observation ? { observation } : {}),
+    }
+  }
+
+  private observationFor(serviceId: string): ServiceObservation | undefined {
+    const row = this.connection.prepare(`
+      SELECT source, container_present, ports, mounts, network, last_seen_at, updated_at
+      FROM service_observations WHERE service_id = ?
+    `).get(serviceId) as {
+      source: ServiceObservation['source']; container_present: 0 | 1
+      ports: ServiceObservation['ports']; mounts: ServiceObservation['mounts']; network: ServiceObservation['network']
+      last_seen_at: string | null; updated_at: string
+    } | undefined
+    if (!row) return undefined
+    return {
+      source: row.source,
+      containerPresent: row.container_present === 1,
+      ports: row.ports,
+      mounts: row.mounts,
+      network: row.network,
+      ...(row.last_seen_at ? { lastSeenAt: row.last_seen_at } : {}),
       updatedAt: row.updated_at,
     }
   }
@@ -622,6 +900,19 @@ function mapPath(row: {
     containerPath: row.container_path,
     purpose: row.purpose,
     readOnly: row.read_only === 1,
+  }
+}
+
+function parseSummary(value: string): Record<string, number> {
+  try {
+    const parsed: unknown = JSON.parse(value)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    return Object.fromEntries(
+      Object.entries(parsed as Record<string, unknown>)
+        .filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1])),
+    )
+  } catch {
+    return {}
   }
 }
 

@@ -12,6 +12,9 @@ const app = await buildApp({
   staticRoot: config.staticRoot,
   logger: true,
   portainerUrl: config.portainerUrl,
+  portainerToken: config.portainerSync.token,
+  portainerSyncEnabled: config.portainerSync.enabled,
+  portainerSyncIntervalMs: config.portainerSync.intervalMs,
   dockerTargets: config.dockerTargets,
 })
 

@@ -25,6 +25,7 @@ connection or user-data upload.
 - Path Map grouped by host and path, with shared-path details, warnings, search, filtering, and edit actions
 - Service search and filters for status, host, network, and exposure
 - Manual, read-only Portainer discovery with reviewable, create-only imports
+- Opt-in continuous read-only Portainer reconciliation with configurable polling and Sync now
 - Portainer preview controls for individual or bulk service selection and target-host assignment
 - Restricted Docker Engine discovery for operator-configured targets, with the same reviewable, create-only import
 - Safe Compose YAML paste or upload that never executes or interpolates the file
@@ -35,7 +36,7 @@ connection or user-data upload.
 ## Deploy with Portainer
 
 The production container is published at `ghcr.io/five2seven/stackmap`. Use the versioned
-`ghcr.io/five2seven/stackmap:1.4.0` tag for a predictable deployment. The `latest` tag follows the most
+`ghcr.io/five2seven/stackmap:1.5.0` tag for a predictable deployment. The `latest` tag follows the most
 recently published release and can be used when automatic movement to a later release is intended.
 Ordinary `main` merges and tag pushes validate without publishing an image; image publication remains an
 explicitly dispatched workflow.
@@ -53,7 +54,7 @@ explicitly dispatched workflow.
 ---
 services:
   stackmap:
-    image: ghcr.io/five2seven/stackmap:1.4.0
+    image: ghcr.io/five2seven/stackmap:1.5.0
     init: true
     container_name: stackmap
     environment:
@@ -171,6 +172,28 @@ the host directory mounted at `/config` is not writable by container UID/GID `10
 host permissions rather than moving the database into the container. Unsupported migration errors mean
 the image and database versions do not match; use a compatible image or the matching cold backup.
 
+## Automatic Portainer sync
+
+Continuous reconciliation is opt-in and disabled by default. Configure a least-privilege, read-only Portainer API token on the server:
+
+```yaml
+environment:
+  - STACKMAP_PORTAINER_URL=https://portainer.example
+  - STACKMAP_PORTAINER_TOKEN=...
+  - STACKMAP_PORTAINER_SYNC_ENABLED=true
+  - STACKMAP_PORTAINER_SYNC_INTERVAL_MS=300000   # optional, 1 minute to 24 hours
+```
+
+The token is used only by the server, is never returned to the browser, and is not the same as the token entered in the manual import flow. StackMap polls every five minutes by default and exposes a **Sync now** action plus last-sync, drift, and error status in the Portainer tab.
+
+Sync is read-only toward Portainer and non-destructive toward StackMap. Container identity is the stable container name, so recreation updates the existing record rather than duplicating it. A field is refreshed only while it still matches the last observed value; manually edited values are preserved. Named volumes are not converted into invented bind paths, containers with no mounts produce no paths, and containers that disappear are reported as no longer observed but are never deleted or retired. If any environment cannot be discovered, the whole run fails and inventory is unchanged; failures back off exponentially up to one hour.
+
+Per-service observations are persisted for matched containers and for legacy, unmatched, and manual records. The dashboard therefore distinguishes structural **Incomplete** records from **Unclassified** enrichment: a container with no published ports, no mounts, only named volumes, or host networking is not reported as incomplete, while an unknown exposure classification remains visible without being conflated with missing data. Named-volume presence is recorded as an observation and never turned into a bind path.
+
+Version 1.5.0 adds database schema migration 5. The migration is forward-only: after upgrading, rollback requires the matching cold `/config` backup and the previous image. The public demo has no sync integration.
+
+Observed facts are stored per service, so the dashboard distinguishes an empty port or mount list that is genuinely not applicable from one that has not been observed. Human classifications such as external exposure remain visible separately as **Unclassified** instead of being counted as structural incompleteness.
+
 ## Import from Docker
 
 StackMap can also read a Docker Engine API directly, for operators who do not run Portainer. Targets are configured server-side with `STACKMAP_DOCKER_TARGETS`, a JSON array of objects with `id`, `name`, `url`, and an optional `token`:
@@ -229,6 +252,7 @@ Additional validation commands are `npm run lint`, `npm run build`, `npm run tes
 - There are no user accounts or cloud synchronization.
 - StackMap never mounts the Docker socket or manages containers. Its optional Portainer and Docker Engine integrations perform only user-initiated, read-only discovery followed by explicit create-only import, and the Docker integration calls only a fixed set of inventory endpoints.
 - There is no container monitoring, polling, synchronization, background refresh, or automatic discovery or import.
+- Portainer reconciliation is opt-in, read-only, and never deletes or retires a StackMap service; it requires a server-side token.
 - SSH, Podman, Proxmox, and Kubernetes discovery are not implemented.
 - Compose import records declared configuration only; it does not deploy, validate, or reconcile a live stack.
 - Markdown export is not available yet.

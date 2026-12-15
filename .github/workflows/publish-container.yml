@@ -152,8 +152,11 @@ jobs:
             'portainer_container_bindings',
             'portainer_host_bindings',
             'portainer_sources',
+            'portainer_sync_services',
+            'portainer_sync_state',
             'schema_migrations',
             'service_dependencies',
+            'service_observations',
             'service_paths',
             'service_ports',
             'services',
@@ -193,7 +196,7 @@ jobs:
             }
           }
           assertEqual(actualTables, expectedTables, 'current table set')
-          assertEqual(schemaVersion, 4, 'v1.1 schema version')
+          assertEqual(schemaVersion, 5, 'current schema version')
           assertEqual(metadataKeys, expectedMetadataKeys, 'Task 2 application metadata keys')
           assertEqual(inventoryRevision, '0', 'fresh inventory revision')
           assertEqual(

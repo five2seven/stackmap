@@ -5,6 +5,7 @@ import { DiscoveryPanel } from './DiscoveryPanel'
 import { portainerImportClient } from '../data/portainerImport'
 import { dockerImportClient } from '../data/dockerImport'
 import { composeImportClient } from '../data/composeImport'
+import { portainerSyncClient } from '../data/portainerSync'
 
 afterEach(() => { cleanup(); vi.restoreAllMocks() })
 
@@ -15,6 +16,9 @@ function mockSources({ portainer, docker, compose }: { portainer: boolean; docke
     targets: docker ? [{ id: 'lab', name: 'Docker lab' }] : [],
   })
   vi.spyOn(composeImportClient, 'status').mockResolvedValue({ enabled: compose })
+  vi.spyOn(portainerSyncClient, 'status').mockResolvedValue({
+    enabled: false, running: false, intervalMs: 0, lastError: '', consecutiveFailures: 0, backoffMs: 0, summary: {},
+  })
 }
 
 describe('DiscoveryPanel', () => {

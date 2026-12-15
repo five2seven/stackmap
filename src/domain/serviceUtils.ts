@@ -2,14 +2,33 @@ import type { Host, PathMapping, Service, ServiceFilters, ServicePort } from './
 import { createUuid } from '../utils/uuid'
 
 export function missingServiceFields(service: Service): string[] {
+  // A planned or retired record is intentionally not yet (or no longer) deployed.
+  if (service.status === 'planned' || service.status === 'retired') return []
+  const observation = service.observation
   const missing: string[] = []
   if (!service.hostId) missing.push('host')
-  if (!service.internalUrl.trim()) missing.push('internal URL')
-  if (!service.ports.length) missing.push('ports')
-  if (!hasConfigurationPath(service.paths)) missing.push('configuration path')
-  if (!service.network.trim()) missing.push('network')
-  if (service.exposure === 'unknown') missing.push('exposure')
+  if (!service.ports.length && observation?.ports !== 'none') missing.push('ports')
+  if (
+    !hasConfigurationPath(service.paths) &&
+    observation?.mounts !== 'none' &&
+    observation?.mounts !== 'named-volume' &&
+    observation?.mounts !== 'secret-only'
+  ) missing.push('configuration path')
+  if (!service.network.trim() && observation?.network !== 'none' && observation?.network !== 'host') missing.push('network')
   return missing
+}
+
+/**
+ * Enrichment fields that do not invalidate an otherwise trustworthy record:
+ * exposure is a human classification, and an internal URL only matters behind
+ * a reverse proxy.
+ */
+export function classificationServiceFields(service: Service): string[] {
+  if (service.status === 'retired' || service.status === 'planned') return []
+  const fields: string[] = []
+  if (service.exposure === 'unknown' && (service.ports.length > 0 || service.applicationUrl.trim())) fields.push('exposure')
+  if (!service.internalUrl.trim() && service.exposure === 'reverse-proxy') fields.push('internal URL')
+  return fields
 }
 
 export type PathStyle = 'absolute' | 'relative'

@@ -7,6 +7,12 @@ export interface DockerTargetConfig {
   token?: string
 }
 
+export interface PortainerSyncConfig {
+  enabled: boolean
+  token?: string
+  intervalMs: number
+}
+
 export interface ServerConfig {
   databasePath: string
   host: string
@@ -14,6 +20,7 @@ export interface ServerConfig {
   staticRoot: string
   portainerUrl?: string
   dockerTargets: DockerTargetConfig[]
+  portainerSync: PortainerSyncConfig
 }
 
 export function loadConfig(
@@ -29,6 +36,7 @@ export function loadConfig(
 
   const portainerUrl = parsePortainerUrl(environment.STACKMAP_PORTAINER_URL)
   const dockerTargets = parseDockerTargets(environment.STACKMAP_DOCKER_TARGETS)
+  const portainerSync = parsePortainerSync(environment, portainerUrl)
 
   return {
     databasePath:
@@ -38,6 +46,7 @@ export function loadConfig(
     port,
     staticRoot: path.resolve(environment.STACKMAP_STATIC_ROOT ?? path.join(cwd, 'dist')),
     dockerTargets,
+    portainerSync,
     ...(portainerUrl ? { portainerUrl } : {}),
   }
 }
@@ -54,6 +63,35 @@ function parsePortainerUrl(value: string | undefined): string | undefined {
     throw new Error('STACKMAP_PORTAINER_URL must be an HTTP or HTTPS URL without credentials, query, or fragment')
   }
   return parsed.toString().replace(/\/$/, '')
+}
+
+const DEFAULT_SYNC_INTERVAL_MS = 5 * 60 * 1000
+const MIN_SYNC_INTERVAL_MS = 60 * 1000
+const MAX_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000
+
+function parsePortainerSync(environment: NodeJS.ProcessEnv, portainerUrl: string | undefined): PortainerSyncConfig {
+  const enabled = parseBooleanFlag(environment.STACKMAP_PORTAINER_SYNC_ENABLED)
+  const rawToken = environment.STACKMAP_PORTAINER_TOKEN
+  const token = rawToken === undefined ? undefined : rawToken.trim()
+  if (token !== undefined && (!token || token.length > 4096)) {
+    throw new Error('STACKMAP_PORTAINER_TOKEN must be a non-empty string of at most 4096 characters')
+  }
+  const intervalMs = environment.STACKMAP_PORTAINER_SYNC_INTERVAL_MS === undefined || environment.STACKMAP_PORTAINER_SYNC_INTERVAL_MS === ''
+    ? DEFAULT_SYNC_INTERVAL_MS
+    : Number(environment.STACKMAP_PORTAINER_SYNC_INTERVAL_MS)
+  if (!Number.isSafeInteger(intervalMs) || intervalMs < MIN_SYNC_INTERVAL_MS || intervalMs > MAX_SYNC_INTERVAL_MS) {
+    throw new Error(`STACKMAP_PORTAINER_SYNC_INTERVAL_MS must be an integer between ${MIN_SYNC_INTERVAL_MS} and ${MAX_SYNC_INTERVAL_MS}`)
+  }
+  if (enabled && (!portainerUrl || !token)) {
+    throw new Error('STACKMAP_PORTAINER_SYNC_ENABLED requires STACKMAP_PORTAINER_URL and STACKMAP_PORTAINER_TOKEN')
+  }
+  return { enabled, ...(token ? { token } : {}), intervalMs }
+}
+
+function parseBooleanFlag(value: string | undefined): boolean {
+  if (value === undefined || value === '' || value === 'false') return false
+  if (value === 'true') return true
+  throw new Error('STACKMAP_PORTAINER_SYNC_ENABLED must be true or false')
 }
 
 const DOCKER_TARGET_ID = /^[a-z0-9][a-z0-9-]{0,63}$/

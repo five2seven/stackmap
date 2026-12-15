@@ -106,12 +106,16 @@ export function createBackup(
       applicationVersion,
     },
     hosts: snapshot.hosts.map((host) => ({ ...host })),
-    services: snapshot.services.map((service) => ({
-      ...service,
-      ports: service.ports.map((port) => ({ ...port })),
-      paths: service.paths.map((path) => ({ ...path })),
-      dependencyIds: [...service.dependencyIds],
-    })),
+    services: snapshot.services.map((service) => {
+      const { observation, ...rest } = service
+      void observation
+      return {
+        ...rest,
+        ports: service.ports.map((port) => ({ ...port })),
+        paths: service.paths.map((path) => ({ ...path })),
+        dependencyIds: [...service.dependencyIds],
+      }
+    }),
   }
 }
 

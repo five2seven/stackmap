@@ -3,6 +3,7 @@ import {
   RESTORE_PREVIEW_CAPACITY,
   RestorePreviewCapacityError,
   RestorePreviewStore,
+  createBackup,
   validateBackup,
 } from './backup.js'
 import { openDatabase } from './database.js'
@@ -26,11 +27,44 @@ function service(id: string) {
 }
 
 describe('backup validation and preview handles', () => {
+  it('omits volatile service observations from portable backups', () => {
+    const observed = {
+      ...service('one'),
+      observation: { source: 'sync', containerPresent: true, ports: 'none', mounts: 'named-volume', network: 'host', updatedAt: timestamp },
+    }
+    const repository = {
+      inventorySnapshot: () => ({ revision: 1, hosts: [], services: [observed] }),
+    } as unknown as SqliteInventoryRepository
+    const backup = createBackup(repository, 'installation', '1.5.0', timestamp)
+    expect('observation' in backup.services[0]).toBe(false)
+    expect(validateBackup(JSON.parse(JSON.stringify(backup))).services).toHaveLength(1)
+  })
+
   it('does not mutate the uploaded object', () => {
     const uploaded = structuredClone(emptyBackup)
     const before = structuredClone(uploaded)
     validateBackup(uploaded)
     expect(uploaded).toEqual(before)
+  })
+
+  it('keeps runtime observations out of the portable backup format', () => {
+    const database = openDatabase(':memory:')
+    const repository = new SqliteInventoryRepository(database.connection)
+    const { revision, ...record } = service('observed')
+    void revision
+    void revision
+    repository.createService(record)
+    database.connection.prepare(`
+      INSERT INTO service_observations
+        (service_id, source, container_present, ports, mounts, network, last_seen_at, updated_at)
+      VALUES (?, 'sync', 0, 'unknown', 'named-volume', 'host', NULL, ?)
+    `).run(record.id, timestamp)
+    expect(repository.getService(record.id)?.observation).toMatchObject({ source: 'sync', mounts: 'named-volume' })
+
+    const exported = createBackup(repository, database.installationId(), '1.5.0', timestamp)
+    expect(JSON.stringify(exported)).not.toContain('observation')
+    expect(validateBackup(exported).services).toHaveLength(1)
+    database.checkpointAndClose()
   })
 
   it('expires opaque preview tokens without changing inventory', () => {
