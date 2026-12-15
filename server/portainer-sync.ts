@@ -217,7 +217,7 @@ export class PortainerSyncService {
       for (const candidate of mapped.services) {
         const identity = normalizeIdentity(candidate.containerName, candidate.containerId)
         seen.add(`${environment.id}\0${identity}`)
-        const raw = containers.find((item) => item.id === candidate.containerId)
+        const raw = containersById.get(candidate.containerId)
         const record = records.find((item) => item.environmentId === environment.id && item.identity === identity)
         const binding = bindings.containers.find((item) => item.environmentId === environment.id && item.containerId === candidate.containerId)
         let existing = record?.serviceId
