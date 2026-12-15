@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 1.4.0
+
+### Added
+
+- Light, dark, and system themes with production persistence and session-only demo behavior.
+- Unified discovery retaining Portainer and adding restricted Docker Engine inventory plus safe Compose YAML paste/upload, all reusing reviewable create-only import.
+
+### Changed
+
+- Compose candidates are recorded as planned declarations rather than live container state.
+
+### Security
+
+- Keep Docker credentials server-side, request only fixed read-only inventory endpoints, project allowlisted fields, and reject redirects.
+- Parse Compose YAML without execution or interpolation, ignore secrets/environment/labels/commands, bound projected data and preview capacity, and re-validate reviewed selections before import.
+- Patch production dependency advisories in Fastify, `@fastify/static`, and `fast-uri`.
+
 ## 1.3.0
 
 ### Added

@@ -2,7 +2,7 @@
 
 ## Theme and infrastructure discovery
 
-- **Status:** In progress (implementation)
+- **Status:** Complete (implementation). PR #57. Release is the separate authorized Tracker task `413487e4-3560-4e1b-8730-9c9ec8724905`.
 - **Tracker task:** `3ae9135f-b618-40a4-8a0d-fd8b2372409f` - StackMap - dark mode and infrastructure discovery
 - **Authoritative plan:** Project Tracker document `stackmap/theme-and-connections.md`
 - **Implementation branch:** `codex/theme-and-discovery`
