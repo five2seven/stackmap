@@ -36,7 +36,7 @@ connection or user-data upload.
 ## Deploy with Portainer
 
 The production container is published at `ghcr.io/five2seven/stackmap`. Use the versioned
-`ghcr.io/five2seven/stackmap:1.5.0` tag for a predictable deployment. The `latest` tag follows the most
+`ghcr.io/five2seven/stackmap:1.5.1` tag for a predictable deployment. The `latest` tag follows the most
 recently published release and can be used when automatic movement to a later release is intended.
 Ordinary `main` merges and tag pushes validate without publishing an image; image publication remains an
 explicitly dispatched workflow.
@@ -54,7 +54,7 @@ explicitly dispatched workflow.
 ---
 services:
   stackmap:
-    image: ghcr.io/five2seven/stackmap:1.5.0
+    image: ghcr.io/five2seven/stackmap:1.5.1
     init: true
     container_name: stackmap
     environment:

@@ -1,5 +1,27 @@
 # Release Notes
 
+## StackMap v1.5.1
+
+### Highlights
+
+- Corrects first-sync identity: an existing host is reused by IP address before name, so a Portainer environment label that differs from the StackMap host name cannot create a duplicate host.
+- Refuses to create a second service when the same container name is already recorded on another host.
+- Sensitive mounts are never adopted as sync-owned, so a pre-existing Docker socket or secret path is preserved and a repeated sync is fully idempotent.
+
+### Upgrade guidance
+
+This is a corrective release with no database schema change from 1.5.0. Keep the same `/config` mount and make a cold backup before replacing the image. Rollback to the 1.5.0 image is compatible with the same database.
+
+### Known limitations
+
+- Reconciliation is read-only and never deletes or retires services.
+- Named volumes are not converted into bind paths, and containers with no mounts produce no paths.
+- Published container validation covers Linux/amd64; ARM64 remains unvalidated.
+
+### Validation
+
+Release-candidate validation covers repeated sync after manual overrides, changed and removed ports and paths, read-only changes, sensitive-path preservation, host adoption, cross-host duplicate refusal, named volumes and no-mount containers, partial-failure rollback, backoff and reset, and a private two-cycle run against a clone of the real database with real read-only Portainer metadata.
+
 ## StackMap v1.5.0
 
 ### Highlights
