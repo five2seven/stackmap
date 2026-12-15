@@ -9,6 +9,11 @@ import { SqliteInventoryRepository } from './repository.js'
 import { applicationVersion } from './version.js'
 import { portainerApiError, registerPortainerApi } from './portainer-api.js'
 import { PortainerClient, PortainerPreviewService, type PortainerFetcher } from './portainer.js'
+import type { DockerTargetConfig } from './config.js'
+import { DockerDiscoveryService, dockerApiError, type DockerFetcher } from './docker.js'
+import { registerDockerApi } from './docker-api.js'
+import { ComposePreviewService } from './compose.js'
+import { composeApiError, registerComposeApi } from './compose-api.js'
 
 export interface BuildAppOptions {
   database: StackMapDatabase
@@ -16,6 +21,8 @@ export interface BuildAppOptions {
   logger?: boolean
   portainerUrl?: string
   portainerFetcher?: PortainerFetcher
+  dockerTargets?: DockerTargetConfig[]
+  dockerFetcher?: DockerFetcher
 }
 
 function isApiRequest(url: string): boolean {
@@ -30,6 +37,10 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       if (backupError) return reply.code(backupError.status).send({
         error: { code: backupError.code, message: backupError.message, requestId: request.id },
       })
+      const composeError = composeApiError(error)
+      if (composeError) return reply.code(composeError.status).send({ error: { code: composeError.code, message: composeError.message, requestId: request.id } })
+      const dockerError = dockerApiError(error)
+      if (dockerError) return reply.code(dockerError.status).send({ error: { code: dockerError.code, message: dockerError.message, requestId: request.id } })
       const portainerError = portainerApiError(error)
       if (portainerError) return reply.code(portainerError.status).send({ error: { code: portainerError.code, message: portainerError.message, requestId: request.id } })
       return sendApiError(error, request, reply)
@@ -80,6 +91,10 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   registerBackupApi(app, inventoryRepository, options.database.installationId)
   registerPortainerApi(app, options.portainerUrl
     ? new PortainerPreviewService(new PortainerClient(options.portainerUrl, options.portainerFetcher), () => inventoryRepository.inventorySnapshot(), Date.now, undefined, options.portainerUrl, inventoryRepository)
+    : undefined)
+  registerComposeApi(app, new ComposePreviewService(() => inventoryRepository.inventorySnapshot(), inventoryRepository))
+  registerDockerApi(app, options.dockerTargets?.length
+    ? new DockerDiscoveryService(options.dockerTargets, () => inventoryRepository.inventorySnapshot(), inventoryRepository, options.dockerFetcher)
     : undefined)
 
   const staticAvailable = fs.existsSync(path.join(options.staticRoot, 'index.html'))

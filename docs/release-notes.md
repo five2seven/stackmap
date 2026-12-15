@@ -1,5 +1,31 @@
 # Release Notes
 
+## StackMap v1.4.0
+
+### Highlights
+
+- Adds light, dark, and system themes across the application. The self-hosted deployment remembers the choice; the public demo applies it for the current page only.
+- Adds unified discovery alongside Portainer: restricted Docker Engine inventory for operator-configured targets, and safe Compose YAML paste/upload. Both reuse the existing preview, duplicate protection, and explicitly acknowledged create-only import.
+- Docker targets are configured server-side with `STACKMAP_DOCKER_TARGETS`. StackMap requests only `/info`, `/version`, and `/containers/json?all=true`, rejects redirects, projects an allowlist of inventory fields, and never reads environment variables or labels.
+- Compose parsing never executes or interpolates the file. Environment, `env_file`, secrets, configs, labels, commands, and entrypoints are ignored; projected data and active previews are bounded.
+- Compose records are marked `planned` and labeled as declared configuration, not live container state.
+
+### Upgrade guidance
+
+Before upgrading, download a server JSON backup and stop StackMap cleanly to make a cold backup of the complete `/config` directory. Preserve the same `/config` mount when recreating the container. Version 1.4.0 makes no database or portable-backup schema change, so existing v1.3.0 inventory and Portainer provenance remain compatible, and the previous `1.3.0` image remains a valid rollback target.
+
+### Known limitations
+
+- Docker discovery requires operator-configured targets and only reads the fixed inventory endpoints; SSH, Podman, Proxmox, and Kubernetes are not implemented.
+- Compose import records declared configuration only and does not deploy, validate, or reconcile a live stack.
+- Portainer and Docker import remain manual and create-only, with no synchronization, polling, background refresh, overwrite, merge, or service updates.
+- Cleartext HTTP for Portainer remains restricted to destinations resolving exclusively to RFC1918 IPv4; HTTPS remains preferred.
+- Published container validation covers Linux/amd64; ARM64 remains unvalidated.
+
+### Validation
+
+Release-candidate validation covers theme resolution, persistence, demo isolation, Docker target validation and redaction, Compose parsing, confirmation tampering, projection and preview-cache bounds, dependency audit, complete application and demo suites, production and demo builds, and Linux/amd64 container validation.
+
 ## StackMap v1.3.0
 
 ### Highlights

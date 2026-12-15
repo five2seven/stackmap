@@ -24,13 +24,13 @@ export interface PortainerEnvironment {
   publicUrl: string
 }
 
-type PortainerEndpoint = PortainerEnvironment & { type?: number }
+export type PortainerEndpoint = PortainerEnvironment & { type?: number }
 
-type DockerInfo = { name: string; operatingSystem: string; osType: string; architecture: string }
-type DockerVersion = { version: string; apiVersion: string }
-type DockerPort = { privatePort: number; publicPort?: number; type: string; ip: string }
-type DockerMount = { type: string; source: string; destination: string; readWrite: boolean }
-type DockerContainer = {
+export type DockerInfo = { name: string; operatingSystem: string; osType: string; architecture: string }
+export type DockerVersion = { version: string; apiVersion: string }
+export type DockerPort = { privatePort: number; publicPort?: number; type: string; ip: string }
+export type DockerMount = { type: string; source: string; destination: string; readWrite: boolean }
+export type DockerContainer = {
   id: string
   names: string[]
   image: string
@@ -38,6 +38,13 @@ type DockerContainer = {
   ports: DockerPort[]
   mounts: DockerMount[]
   networks: string[]
+}
+
+export interface PreviewClient {
+  environments(apiToken: string): Promise<PortainerEndpoint[]>
+  info(environmentId: number, apiToken: string): Promise<DockerInfo>
+  version(environmentId: number, apiToken: string): Promise<DockerVersion>
+  containers(environmentId: number, apiToken: string): Promise<DockerContainer[]>
 }
 
 export interface PreviewWarning { code: string; message: string }
@@ -75,7 +82,7 @@ export class PortainerError extends Error {
   constructor(public readonly code: string, message: string) { super(message) }
 }
 
-export class PortainerClient {
+export class PortainerClient implements PreviewClient {
   private readonly fetcher: PortainerFetcher
 
   constructor(
@@ -141,7 +148,7 @@ export class PortainerPreviewService {
   private readonly sessions = new Map<string, Session>()
   private readonly previews = new Map<string, StoredPreview>()
   constructor(
-    private readonly client: PortainerClient,
+    private readonly client: PreviewClient,
     private readonly snapshot: () => InventorySnapshot,
     private readonly now: () => number = Date.now,
     private readonly sessionTtlMs = SESSION_TTL_MS,
@@ -385,7 +392,7 @@ function projectPort(value: unknown): DockerPort {
   }
 }
 
-function mapEnvironment(environment: PortainerEnvironment, info: DockerInfo, version: DockerVersion, containers: DockerContainer[], inventory: InventorySnapshot, bindings: PortainerBindingSnapshot) {
+export function mapEnvironment(environment: PortainerEnvironment, info: DockerInfo, version: DockerVersion, containers: DockerContainer[], inventory: InventorySnapshot, bindings: PortainerBindingSnapshot) {
   const timestamp = new Date().toISOString()
   const literalIp = parseLiteralIp(environment.publicUrl)
   const hostId = randomUUID()
@@ -454,7 +461,7 @@ function uniquePorts(ports: DockerPort[], warnings: PreviewWarning[]): Inventory
   return result
 }
 
-function addSelectionConflicts(services: PortainerServiceCandidate[]) {
+export function addSelectionConflicts(services: PortainerServiceCandidate[]) {
   services.forEach((service, index) => services.slice(index + 1).forEach((candidate) => {
     if (service.hostId === candidate.hostId && service.containerName.toLowerCase() === candidate.containerName.toLowerCase()) {
       const conflict = { code: 'DISCOVERED_CONTAINER_NAME_DUPLICATE', message: `Also discovered as ${candidate.name}.`, blocking: false }

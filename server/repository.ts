@@ -53,6 +53,9 @@ export class RestoreConflictError extends Error {
 export class PortainerImportConflictError extends Error {
   constructor(public readonly code: 'PORTAINER_PREVIEW_STALE' | 'PORTAINER_ALREADY_BOUND') { super(code) }
 }
+export class ComposeImportConflictError extends Error {
+  constructor(public readonly code: 'COMPOSE_PREVIEW_STALE' | 'COMPOSE_ALREADY_EXISTS') { super(code) }
+}
 export interface InventorySnapshot {
   revision: number
   hosts: InventoryHost[]
@@ -71,6 +74,14 @@ export interface PortainerImportSelection {
 export interface PortainerImportResult {
   inventoryRevision: number
   hostIds: string[]
+  serviceIds: string[]
+}
+export interface ComposeImportSelection {
+  expectedRevision: number
+  services: NewInventoryService[]
+}
+export interface ComposeImportResult {
+  inventoryRevision: number
   serviceIds: string[]
 }
 export type PortainerImportStage = 'source' | 'host' | 'service' | 'children' | 'binding' | 'revision'
@@ -183,6 +194,38 @@ export class SqliteInventoryRepository {
       if (updated.changes !== 1) throw new PortainerImportConflictError('PORTAINER_PREVIEW_STALE')
       this.afterPortainerImportStage?.('revision')
       return { inventoryRevision: nextRevision, hostIds: selection.hosts.map(({ host }) => host.id), serviceIds: selection.services.map(({ service }) => service.id) }
+    })()
+  }
+
+  importCompose(selection: ComposeImportSelection): ComposeImportResult {
+    if (!selection.services.length) throw new InventoryValidationError('Select at least one service to import')
+    for (const service of selection.services) validateService(service)
+    return this.connection.transaction(() => {
+      const { revision, storedValue } = this.readInventoryRevision()
+      if (revision !== selection.expectedRevision) throw new ComposeImportConflictError('COMPOSE_PREVIEW_STALE')
+      if (revision === Number.MAX_SAFE_INTEGER) throw new Error('Inventory revision cannot be incremented safely')
+      const existingNames = new Set(
+        (this.connection.prepare('SELECT container_name, host_id FROM services').all() as Array<{ container_name: string; host_id: string | null }>)
+          .map((row) => `${row.host_id ?? ''}\0${row.container_name.trim().toLowerCase()}`),
+      )
+      const selectedNames = new Set<string>()
+      for (const service of selection.services) {
+        const key = `${service.hostId ?? ''}\0${service.containerName.trim().toLowerCase()}`
+        if (existingNames.has(key) || selectedNames.has(key)) throw new ComposeImportConflictError('COMPOSE_ALREADY_EXISTS')
+        if (!service.hostId) {
+          const globalMatch = [...existingNames].some((name) => name.endsWith(`\0${service.containerName.trim().toLowerCase()}`))
+          if (globalMatch) throw new ComposeImportConflictError('COMPOSE_ALREADY_EXISTS')
+        }
+        selectedNames.add(key)
+        this.insertService(service)
+        this.replaceServiceChildren(service)
+      }
+      const nextRevision = revision + 1
+      const updated = this.connection.prepare(`
+        UPDATE application_metadata SET value = ? WHERE key = 'inventory_revision' AND value = ?
+      `).run(String(nextRevision), storedValue)
+      if (updated.changes !== 1) throw new ComposeImportConflictError('COMPOSE_PREVIEW_STALE')
+      return { inventoryRevision: nextRevision, serviceIds: selection.services.map((service) => service.id) }
     })()
   }
 

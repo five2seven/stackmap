@@ -12,6 +12,7 @@ const app = await buildApp({
   staticRoot: config.staticRoot,
   logger: true,
   portainerUrl: config.portainerUrl,
+  dockerTargets: config.dockerTargets,
 })
 
 const shutdown = createShutdownHandler({ app })
