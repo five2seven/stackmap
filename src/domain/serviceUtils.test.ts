@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  classificationServiceFields,
   createService,
   duplicateContainerNameServiceIds,
   duplicatePortServiceIds,
@@ -9,7 +10,7 @@ import {
   isAbsolutePath,
   missingServiceFields,
 } from './serviceUtils'
-import type { Host, ServiceFilters } from './types'
+import type { Host, Service, ServiceFilters } from './types'
 
 const filters: ServiceFilters = {
   query: '',
@@ -140,11 +141,9 @@ describe('service utilities', () => {
     const incomplete = createService('Name only')
     expect(missingServiceFields(incomplete)).toEqual([
       'host',
-      'internal URL',
       'ports',
       'configuration path',
       'network',
-      'exposure',
     ])
 
     const complete = {
@@ -157,6 +156,28 @@ describe('service utilities', () => {
       exposure: 'local' as const,
     }
     expect(missingServiceFields(complete)).toEqual([])
+  })
+
+  it('uses observed facts and explicit N/A instead of requiring ports and bind paths for every service', () => {
+    const base = { ...createService('Observed'), hostId: 'host-1', network: 'host', exposure: 'local' as const }
+    const observation = (overrides: Partial<NonNullable<Service['observation']>> = {}): NonNullable<Service['observation']> => ({
+      source: 'sync', containerPresent: true, ports: 'none', mounts: 'none', network: 'host',
+      updatedAt: '2026-12-15T00:00:00.000Z', ...overrides,
+    })
+
+    expect(missingServiceFields({ ...base, observation: observation() })).toEqual([])
+    expect(missingServiceFields({ ...base, network: '', observation: observation({ mounts: 'named-volume', network: 'observed' }) })).toEqual(['network'])
+    expect(missingServiceFields({ ...base, observation: observation({ mounts: 'secret-only' }) })).toEqual([])
+    expect(missingServiceFields({ ...base, observation: observation({ mounts: 'bind' }) })).toEqual(['configuration path'])
+    expect(missingServiceFields({ ...base, observation: observation({ containerPresent: false, ports: 'unknown', mounts: 'unknown', network: 'unknown' }) }))
+      .toEqual(['ports', 'configuration path'])
+    expect(missingServiceFields({ ...base, observation: observation({ ports: 'observed' }) })).toEqual(['ports'])
+    expect(missingServiceFields({ ...base, status: 'planned', observation: undefined })).toEqual([])
+    expect(missingServiceFields({ ...base, status: 'retired', observation: undefined })).toEqual([])
+    expect(missingServiceFields({ ...base, exposure: 'reverse-proxy', ports: [], observation: observation() })).toEqual([])
+    expect(classificationServiceFields({ ...base, exposure: 'reverse-proxy', ports: [], observation: observation() })).toEqual(['internal URL'])
+    expect(classificationServiceFields({ ...base, exposure: 'unknown', ports: [{ hostPort: 80, protocol: 'tcp', description: '' }], observation: observation({ ports: 'observed' }) }))
+      .toEqual(['exposure'])
   })
 
   it('classifies Unix, Windows drive, UNC, and relative paths', () => {

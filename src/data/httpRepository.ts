@@ -1,6 +1,10 @@
 import {
   EXPOSURES,
   HOST_TYPES,
+  MOUNT_OBSERVATIONS,
+  NETWORK_OBSERVATIONS,
+  OBSERVATION_SOURCES,
+  PORT_OBSERVATIONS,
   PORT_PROTOCOLS,
   SERVICE_STATUSES,
   type Host,
@@ -147,9 +151,9 @@ function isApiService(value: unknown): value is ApiService {
   const keys = [
     'id', 'name', 'containerName', 'dockerImage', 'description', 'applicationUrl', 'status', 'hostId',
     'internalUrl', 'ports', 'paths', 'network', 'exposure', 'dependencyIds', 'notes', 'createdAt',
-    'updatedAt', 'revision',
+    'updatedAt', 'revision', 'observation',
   ]
-  if (!isObject(value) || !hasAllowedKeys(value, keys, keys.filter((key) => key !== 'hostId'))) return false
+  if (!isObject(value) || !hasAllowedKeys(value, keys, keys.filter((key) => key !== 'hostId' && key !== 'observation'))) return false
   const ports = value.ports
   const paths = value.paths
   const dependencies = value.dependencyIds
@@ -163,7 +167,21 @@ function isApiService(value: unknown): value is ApiService {
     new Set(paths.map((path) => (path as Record<string, unknown>).id)).size === paths.length &&
     isString(value.network) && EXPOSURES.includes(value.exposure as Service['exposure']) &&
     Array.isArray(dependencies) && dependencies.every(isNonblank) && new Set(dependencies).size === dependencies.length &&
-    isString(value.notes) && isTimestamp(value.createdAt) && isTimestamp(value.updatedAt) && isRevision(value.revision)
+    isString(value.notes) && isTimestamp(value.createdAt) && isTimestamp(value.updatedAt) && isRevision(value.revision) &&
+    (value.observation === undefined || isApiObservation(value.observation))
+}
+
+function isApiObservation(value: unknown): boolean {
+  if (!isObject(value)) return false
+  const keys = ['source', 'containerPresent', 'ports', 'mounts', 'network', 'lastSeenAt', 'updatedAt']
+  if (!hasAllowedKeys(value, keys, keys.filter((key) => key !== 'lastSeenAt'))) return false
+  return OBSERVATION_SOURCES.includes(value.source as never) &&
+    typeof value.containerPresent === 'boolean' &&
+    PORT_OBSERVATIONS.includes(value.ports as never) &&
+    MOUNT_OBSERVATIONS.includes(value.mounts as never) &&
+    NETWORK_OBSERVATIONS.includes(value.network as never) &&
+    (value.lastSeenAt === undefined || isTimestamp(value.lastSeenAt)) &&
+    isTimestamp(value.updatedAt)
 }
 
 function isValidResponseData(path: string, method = 'GET', data: unknown): boolean {
@@ -258,8 +276,10 @@ export class HttpStackMapRepository implements StackMapRepository {
   }
 
   async putService(service: Service): Promise<void> {
+    const { observation, ...serviceRecord } = service
+    void observation
     const record = {
-      ...service,
+      ...serviceRecord,
       ports: service.ports.map((port) => ({ ...port, id: port.id ?? createUuid() })),
     }
     const expectedRevision = this.serviceRevisions.get(service.id)

@@ -162,6 +162,17 @@ const portainerSyncSchemaSql = `
   ) STRICT;
 
   CREATE INDEX portainer_sync_services_service_idx ON portainer_sync_services(service_id);
+
+  CREATE TABLE service_observations (
+    service_id TEXT PRIMARY KEY REFERENCES services(id) ON UPDATE CASCADE ON DELETE CASCADE,
+    source TEXT NOT NULL CHECK (source IN ('sync', 'manual', 'legacy')),
+    container_present INTEGER NOT NULL CHECK (container_present IN (0, 1)),
+    ports TEXT NOT NULL CHECK (ports IN ('observed', 'none', 'unknown')),
+    mounts TEXT NOT NULL CHECK (mounts IN ('bind', 'named-volume', 'none', 'secret-only', 'unknown')),
+    network TEXT NOT NULL CHECK (network IN ('observed', 'host', 'none', 'unknown')),
+    last_seen_at TEXT,
+    updated_at TEXT NOT NULL
+  ) STRICT;
 `
 
 export function migrationChecksum(version: number, name: string, definition: string): string {

@@ -8,6 +8,7 @@
 
 - Opt-in, read-only continuous Portainer reconciliation with a server-side credential, configurable polling (five minutes by default), a manual **Sync now** action, status/backoff visibility, and stable identity across container recreation.
 - Observed-versus-manual field ownership so user-edited values are preserved, plus named-volume and no-mount handling that never invents paths. Containers that disappear are reported but never deleted or retired.
+- Persisted per-service observations so the dashboard distinguishes not-applicable ports, mounts, and networks from unknown facts, while exposure and other human classifications remain visible as Unclassified.
 - Portainer reconciliation state migration (database schema version 5).
 
 ### Security

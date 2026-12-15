@@ -8,6 +8,8 @@
 - Container identity is based on the stable container name rather than the Docker container ID, so a recreated container updates its existing StackMap record instead of creating a duplicate.
 - Fields are owned separately: a value is refreshed only when it still matches what StackMap last observed. Values you changed manually are preserved and reported.
 - Named volumes are not turned into invented bind paths, containers with no mounts produce no paths, and containers that disappear are reported as no longer observed without being deleted or retired.
+- Per-service observations are persisted for matched, legacy, unmatched, and manual records. The dashboard now separates structural **Incomplete** records from **Unclassified** enrichment such as an unknown exposure classification.
+- Per-service observations record container presence and whether ports, mounts, and networks were observed or not applicable. The dashboard separates structural incompleteness from enrichment that still needs classification, such as unknown exposure.
 - Sync is disabled by default and requires `STACKMAP_PORTAINER_URL`, `STACKMAP_PORTAINER_TOKEN`, and `STACKMAP_PORTAINER_SYNC_ENABLED=true`. `STACKMAP_PORTAINER_SYNC_INTERVAL_MS` configures polling between one minute and 24 hours.
 
 ### Upgrade guidance

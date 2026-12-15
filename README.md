@@ -188,7 +188,11 @@ The token is used only by the server, is never returned to the browser, and is n
 
 Sync is read-only toward Portainer and non-destructive toward StackMap. Container identity is the stable container name, so recreation updates the existing record rather than duplicating it. A field is refreshed only while it still matches the last observed value; manually edited values are preserved. Named volumes are not converted into invented bind paths, containers with no mounts produce no paths, and containers that disappear are reported as no longer observed but are never deleted or retired. If any environment cannot be discovered, the whole run fails and inventory is unchanged; failures back off exponentially up to one hour.
 
+Per-service observations are persisted for matched containers and for legacy, unmatched, and manual records. The dashboard therefore distinguishes structural **Incomplete** records from **Unclassified** enrichment: a container with no published ports, no mounts, only named volumes, or host networking is not reported as incomplete, while an unknown exposure classification remains visible without being conflated with missing data. Named-volume presence is recorded as an observation and never turned into a bind path.
+
 Version 1.5.0 adds database schema migration 5. The migration is forward-only: after upgrading, rollback requires the matching cold `/config` backup and the previous image. The public demo has no sync integration.
+
+Observed facts are stored per service, so the dashboard distinguishes an empty port or mount list that is genuinely not applicable from one that has not been observed. Human classifications such as external exposure remain visible separately as **Unclassified** instead of being counted as structural incompleteness.
 
 ## Import from Docker
 

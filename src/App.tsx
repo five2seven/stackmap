@@ -8,6 +8,7 @@ import {
   filterServices,
   getPathWarnings,
   missingServiceFields,
+  classificationServiceFields,
 } from './domain/serviceUtils'
 import {
   EXPOSURES,
@@ -414,6 +415,14 @@ function App({ repository, backupClient, mode = 'production', DiscoveryPanel, th
             <strong>{services.filter((service) => missingServiceFields(service).length).length}</strong>
             <span>Incomplete</span>
           </div>
+          <div>
+            <strong>{services.filter((service) => classificationServiceFields(service).length).length}</strong>
+            <span>Unclassified</span>
+          </div>
+          <div>
+            <strong>{services.filter((service) => classificationServiceFields(service).length).length}</strong>
+            <span>Unclassified</span>
+          </div>
           <div className={conflictIds.size ? 'summary-warning' : ''}>
             <strong>{conflictIds.size}</strong>
             <span>Port conflicts</span>
@@ -576,6 +585,7 @@ function App({ repository, backupClient, mode = 'production', DiscoveryPanel, th
             <div className="service-list">
               {visibleServices.map((service) => {
                 const missing = missingServiceFields(service)
+                const classification = classificationServiceFields(service)
                 const pathWarnings = getPathWarnings(service.paths)
                 return (
                   <article className="service-card" key={service.id}>
@@ -589,6 +599,9 @@ function App({ repository, backupClient, mode = 'production', DiscoveryPanel, th
                           <span className="issue-badge">
                             Incomplete
                           </span>
+                        )}
+                        {classification.length > 0 && (
+                          <span className="issue-badge">Needs classification</span>
                         )}
                         {conflictIds.has(service.id) && (
                           <span className="conflict-badge">Host-port conflict</span>

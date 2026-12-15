@@ -3,12 +3,14 @@ import type { InventoryPath, InventoryPort, InventoryService, NewInventoryServic
 import {
   isDockerCompatibleEnvironment,
   mapEnvironment,
+  type DockerContainer,
   type PortainerEndpoint,
   type PortainerHostCandidate,
   type PortainerServiceCandidate,
   type PreviewClient,
 } from './portainer.js'
 import type {
+  PortainerSyncObservation,
   PortainerSyncPlan,
   PortainerSyncServiceSelection,
   PortainerSyncState,
@@ -168,7 +170,7 @@ export class PortainerSyncService {
     const records = this.repository.portainerSyncRecords(this.origin)
     const environments = (await this.client.environments(this.token)).filter(isDockerCompatibleEnvironment)
 
-    const discovered: Array<{ environment: PortainerEndpoint; containers: number; mapped: ReturnType<typeof mapEnvironment> }> = []
+    const discovered: Array<{ environment: PortainerEndpoint; containers: DockerContainer[]; mapped: ReturnType<typeof mapEnvironment> }> = []
     for (const environment of environments) {
       const [info, version, containers] = await Promise.all([
         this.client.info(environment.id, this.token),
@@ -177,7 +179,7 @@ export class PortainerSyncService {
       ])
       discovered.push({
         environment,
-        containers: containers.length,
+        containers,
         mapped: mapEnvironment(environment, info, version, containers, inventory, bindings),
       })
     }
@@ -185,12 +187,14 @@ export class PortainerSyncService {
     const now = new Date(this.now()).toISOString()
     const hosts: PortainerSyncPlan['hosts'] = []
     const services: PortainerSyncServiceSelection[] = []
+    const observations: PortainerSyncPlan['observations'] = []
+    const matchedServiceIds = new Set<string>()
     const missing: PortainerSyncPlan['missing'] = []
     const reconciledEnvironmentIds = new Set<number>()
     const seen = new Set<string>()
     const summary = {
       environments: discovered.length,
-      containers: discovered.reduce((total, item) => total + item.containers, 0),
+      containers: discovered.reduce((total, item) => total + item.containers.length, 0),
       createdHosts: 0,
       createdServices: 0,
       updatedServices: 0,
@@ -205,13 +209,15 @@ export class PortainerSyncService {
     }
 
     for (const { environment, containers, mapped } of discovered) {
-      if (containers === 0) { reconciledEnvironmentIds.add(environment.id); continue }
+      if (containers.length === 0) { reconciledEnvironmentIds.add(environment.id); continue }
       const hostId = this.resolveHost(environment.id, mapped.host, inventory, bindings, hosts, summary)
       if (!hostId) continue
       reconciledEnvironmentIds.add(environment.id)
+      const containersById = new Map(containers.map((container) => [container.id, container]))
       for (const candidate of mapped.services) {
         const identity = normalizeIdentity(candidate.containerName, candidate.containerId)
         seen.add(`${environment.id}\0${identity}`)
+        const raw = containers.find((item) => item.id === candidate.containerId)
         const record = records.find((item) => item.environmentId === environment.id && item.identity === identity)
         const binding = bindings.containers.find((item) => item.environmentId === environment.id && item.containerId === candidate.containerId)
         let existing = record?.serviceId
@@ -225,6 +231,7 @@ export class PortainerSyncService {
           else if (nameMatches.length > 1) { summary.conflicts += 1; continue }
         }
 
+        let serviceId: string
         if (existing) {
           const previous = record ? parseObserved(record.observed) : undefined
           const reconciled = reconcile(existing, candidate, previous, now)
@@ -242,6 +249,7 @@ export class PortainerSyncService {
           summary.secretMountsSkipped += reconciled.secretMounts
           if (reconciled.changed) summary.updatedServices += 1
           else summary.unchangedServices += 1
+          serviceId = existing.id
         } else {
           const created = createService(candidate, hostId, now)
           inventory.services.push({ ...created, revision: 1 })
@@ -254,7 +262,10 @@ export class PortainerSyncService {
           })
           summary.createdServices += 1
           summary.secretMountsSkipped += candidate.paths.filter((item) => isSensitiveHostPath(item.hostPath)).length
+          serviceId = created.id
         }
+        matchedServiceIds.add(serviceId)
+        observations.push({ serviceId, ...classifyObservation(raw, attemptedAt) })
         summary.namedVolumesSkipped += candidate.warnings.filter(({ code }) => code === 'VOLUME_SKIPPED').length
         summary.warnings += candidate.warnings.length
       }
@@ -267,6 +278,21 @@ export class PortainerSyncService {
       summary.missingContainers += 1
     }
 
+    for (const service of inventory.services) {
+      if (matchedServiceIds.has(service.id)) continue
+      const record = records.find((item) => item.serviceId === service.id)
+      const legacy = bindings.containers.some((item) => item.serviceId === service.id)
+      observations.push({
+        serviceId: service.id,
+        source: record ? 'sync' : legacy ? 'legacy' : 'manual',
+        containerPresent: false,
+        ports: 'unknown',
+        mounts: 'unknown',
+        network: 'unknown',
+        ...(record?.lastSeenAt ? { lastSeenAt: record.lastSeenAt } : {}),
+      })
+    }
+
     return {
       origin: this.origin,
       expectedRevision: inventory.revision,
@@ -274,6 +300,7 @@ export class PortainerSyncService {
       nextAttemptAt: new Date(this.now() + this.intervalMs).toISOString(),
       hosts,
       services,
+      observations,
       missing,
       summary,
     }
@@ -420,6 +447,24 @@ function observedSnapshot(service: { ports: InventoryPort[]; paths: InventoryPat
     status: candidate.status,
     ports: service.ports.filter((port) => candidate.ports.some((observed) => samePort(port, observed))),
     paths: service.paths.filter((item) => candidate.paths.some((observed) => observed.hostPath === item.hostPath && observed.containerPath === item.containerPath)),
+  }
+}
+
+function classifyObservation(container: DockerContainer | undefined, lastSeenAt: string): Omit<PortainerSyncObservation, 'serviceId'> {
+  if (!container) {
+    return { source: 'sync', containerPresent: false, ports: 'unknown', mounts: 'unknown', network: 'unknown' }
+  }
+  const bind = container.mounts.filter((mount) => mount.type === 'bind' && !isSensitiveHostPath(mount.source) && !DOCKER_SOCKET.test(mount.source)).length
+  const named = container.mounts.filter((mount) => mount.type === 'volume').length
+  const secret = container.mounts.filter((mount) => isSensitiveHostPath(mount.source) || DOCKER_SOCKET.test(mount.source)).length
+  const other = container.mounts.length - bind - named - secret
+  return {
+    source: 'sync',
+    containerPresent: true,
+    ports: container.ports.length ? 'observed' : container.networks.includes('host') ? 'unknown' : 'none',
+    mounts: bind ? 'bind' : named ? 'named-volume' : secret && !other ? 'secret-only' : container.mounts.length === 0 ? 'none' : 'unknown',
+    network: container.networks.includes('host') ? 'host' : container.networks.length ? 'observed' : 'none',
+    lastSeenAt,
   }
 }
 

@@ -10,6 +10,7 @@ import {
   type InventoryService,
   type NewInventoryHost,
   type NewInventoryService,
+  type ServiceObservation,
 } from './inventory.js'
 
 type HostRow = {
@@ -130,9 +131,12 @@ export interface PortainerSyncPlan {
   nextAttemptAt: string
   hosts: PortainerSyncHostSelection[]
   services: PortainerSyncServiceSelection[]
+  observations: PortainerSyncObservation[]
   missing: Array<{ environmentId: number; identity: string }>
   summary: Record<string, number>
 }
+
+export type PortainerSyncObservation = Omit<NonNullable<InventoryService['observation']>, 'updatedAt'> & { serviceId: string }
 
 export interface PortainerSyncApplyResult {
   inventoryRevision: number
@@ -426,6 +430,26 @@ export class SqliteInventoryRepository {
         if (!serviceId) throw new InventoryValidationError('A sync service entry requires a service identity')
         bindContainer.run(sourceId, item.environmentId, item.containerId, serviceId, sourceAt)
         recordContainer.run(plan.origin, item.environmentId, item.identity, item.containerId, serviceId, item.observed, sourceAt)
+      }
+
+      const upsertObservation = this.connection.prepare(`
+        INSERT INTO service_observations
+          (service_id, source, container_present, ports, mounts, network, last_seen_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(service_id) DO UPDATE SET
+          source = excluded.source,
+          container_present = excluded.container_present,
+          ports = excluded.ports,
+          mounts = excluded.mounts,
+          network = excluded.network,
+          last_seen_at = excluded.last_seen_at,
+          updated_at = excluded.updated_at
+      `)
+      for (const item of plan.observations) {
+        upsertObservation.run(
+          item.serviceId, item.source, item.containerPresent ? 1 : 0, item.ports, item.mounts, item.network,
+          item.lastSeenAt ?? null, plan.attemptedAt,
+        )
       }
 
       const markMissing = this.connection.prepare(`
@@ -771,6 +795,7 @@ export class SqliteInventoryRepository {
     const dependencyIds = this.connection.prepare(`
       SELECT dependency_id FROM service_dependencies WHERE service_id = ? ORDER BY position
     `).pluck().all(row.id) as string[]
+    const observation = this.observationFor(row.id)
     return {
       id: row.id,
       name: row.name,
@@ -795,6 +820,28 @@ export class SqliteInventoryRepository {
       notes: row.notes,
       revision: row.revision,
       createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      ...(observation ? { observation } : {}),
+    }
+  }
+
+  private observationFor(serviceId: string): ServiceObservation | undefined {
+    const row = this.connection.prepare(`
+      SELECT source, container_present, ports, mounts, network, last_seen_at, updated_at
+      FROM service_observations WHERE service_id = ?
+    `).get(serviceId) as {
+      source: ServiceObservation['source']; container_present: 0 | 1
+      ports: ServiceObservation['ports']; mounts: ServiceObservation['mounts']; network: ServiceObservation['network']
+      last_seen_at: string | null; updated_at: string
+    } | undefined
+    if (!row) return undefined
+    return {
+      source: row.source,
+      containerPresent: row.container_present === 1,
+      ports: row.ports,
+      mounts: row.mounts,
+      network: row.network,
+      ...(row.last_seen_at ? { lastSeenAt: row.last_seen_at } : {}),
       updatedAt: row.updated_at,
     }
   }

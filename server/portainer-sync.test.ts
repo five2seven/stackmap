@@ -21,6 +21,16 @@ function container(overrides: Partial<DockerContainer> = {}): DockerContainer {
   return { id: 'container-1', names: ['/web'], image: 'nginx:1', state: 'running', ports: [], mounts: [], networks: ['bridge'], ...overrides }
 }
 
+function manualService(overrides: Record<string, unknown> = {}) {
+  const timestamp = '2026-12-15T12:00:00.000Z'
+  return {
+    id: 'manual-service', name: 'Manual', containerName: 'manual', dockerImage: '', description: '',
+    applicationUrl: '', status: 'active' as const, internalUrl: '', ports: [], paths: [], network: '',
+    exposure: 'unknown' as const, dependencyIds: [], notes: '', createdAt: timestamp, updatedAt: timestamp,
+    ...overrides,
+  }
+}
+
 function client(containers: () => Promise<DockerContainer[]>, environments: Array<{ id: number; name: string; containerEngine: string; publicUrl: string }> = [{ id: 1, name: 'OMV', containerEngine: 'docker', publicUrl: origin }]): PreviewClient {
   return {
     environments: vi.fn(async () => environments),
@@ -50,6 +60,7 @@ describe('PortainerSyncService', () => {
       containerName: 'web', dockerImage: 'nginx:1', network: 'bridge', status: 'active',
       ports: [{ hostPort: 8080, containerPort: 80, protocol: 'tcp' }],
       paths: [{ hostPath: '/srv/web', containerPath: '/config', purpose: 'Configuration' }],
+      observation: { source: 'sync', containerPresent: true, ports: 'observed', mounts: 'bind', network: 'observed' },
     })
     expect(repository.inventoryRevision()).toBe(1)
 
@@ -111,6 +122,8 @@ describe('PortainerSyncService', () => {
     const bare = repository.listServices().find((item) => item.containerName === 'bare')!
     expect(named.paths).toEqual([])
     expect(bare.paths).toEqual([])
+    expect(named.observation?.mounts).toBe('named-volume')
+    expect(bare.observation?.mounts).toBe('none')
     expect(status.summary.namedVolumesSkipped).toBeGreaterThanOrEqual(1)
     synced.stop()
   })
@@ -185,8 +198,28 @@ describe('PortainerSyncService', () => {
     current = []
     const status = await synced.syncNow()
     expect(status.summary.missingContainers).toBe(1)
-    expect(repository.listServices()).toEqual([created])
+    const after = repository.listServices()
+    expect(after).toHaveLength(1)
+    expect(after[0]).toMatchObject({ id: created.id, name: created.name, status: created.status, ports: created.ports, paths: created.paths })
+    expect(after[0].observation).toMatchObject({ containerPresent: false, ports: 'unknown', mounts: 'unknown', network: 'unknown' })
     expect(repository.portainerSyncRecords(origin)[0].missingSince).toBeTruthy()
+    synced.stop()
+  })
+
+  it('persists explicit unknown observations for manual and legacy records', async () => {
+    const { repository } = fixture()
+    const manual = repository.createService(manualService())
+    const legacy = repository.createService(manualService({ id: 'legacy-service', containerName: 'legacy' }))
+    const timestamp = '2026-12-15T12:00:00.000Z'
+    repository.connection.prepare("INSERT INTO portainer_sources (origin, created_at, last_imported_at) VALUES (?, ?, ?)").run(origin, timestamp, timestamp)
+    const sourceId = repository.connection.prepare('SELECT id FROM portainer_sources WHERE origin = ?').pluck().get(origin)
+    repository.connection.prepare("INSERT INTO portainer_container_bindings (source_id, environment_id, container_id, service_id, imported_at) VALUES (?, 1, 'legacy-container', ?, ?)").run(sourceId, legacy.id, timestamp)
+
+    const synced = service(repository, client(async () => []))
+    await synced.syncNow()
+
+    expect(repository.getService(manual.id)?.observation).toMatchObject({ source: 'manual', containerPresent: false, ports: 'unknown', mounts: 'unknown', network: 'unknown' })
+    expect(repository.getService(legacy.id)?.observation).toMatchObject({ source: 'legacy', containerPresent: false, ports: 'unknown', mounts: 'unknown', network: 'unknown' })
     synced.stop()
   })
 
@@ -228,6 +261,7 @@ describe('PortainerSyncService', () => {
           observed: '{}',
         },
       ],
+      observations: [],
       missing: [],
       summary: {},
     })).toThrow()

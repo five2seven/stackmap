@@ -36,6 +36,7 @@ describe('openDatabase', () => {
       'portainer_sync_state',
       'schema_migrations',
       'service_dependencies',
+      'service_observations',
       'service_paths',
       'service_ports',
       'services',
