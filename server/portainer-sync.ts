@@ -374,6 +374,23 @@ function samePort(left: InventoryPort, right: InventoryPort): boolean {
   return left.hostPort === right.hostPort && left.containerPort === right.containerPort && left.protocol === right.protocol
 }
 
+function samePortIdentity(left: InventoryPort, right: InventoryPort): boolean {
+  return (left.containerPort !== undefined && left.containerPort === right.containerPort && left.protocol === right.protocol) ||
+    (left.hostPort !== undefined && left.hostPort === right.hostPort)
+}
+
+function portRemovalSafe(current: InventoryPort, observed: InventoryPort): boolean {
+  return samePort(current, observed) && (!current.description || current.description === observed.description)
+}
+
+function pathIdentityOwned(current: InventoryPath, observed: InventoryPath): boolean {
+  return current.hostPath === observed.hostPath && current.containerPath === observed.containerPath && current.readOnly === observed.readOnly
+}
+
+function pathRemovalSafe(current: InventoryPath, observed: InventoryPath): boolean {
+  return pathIdentityOwned(current, observed) && (!current.purpose || current.purpose === observed.purpose)
+}
+
 function reconcile(
   existing: InventoryService,
   candidate: PortainerServiceCandidate,
@@ -399,38 +416,103 @@ function reconcile(
   scalar('network')
   if (candidate.status !== 'retired') scalar('status')
 
-  const previousPorts = new Map((previous?.ports ?? []).map((port) => [port.id, port]))
+  const oldPorts = previous?.ports ?? []
+  const oldPortsById = new Map(oldPorts.map((port) => [port.id, port]))
+  const currentPortsById = new Map(next.ports.map((port) => [port.id, port]))
+  const matchedOldPorts = new Set<string>()
+  const matchedCurrentPorts = new Set<string>()
   for (const observed of candidate.ports) {
-    const match = next.ports.find((port) => samePort(port, observed))
-    if (match) {
-      const old = previousPorts.get(match.id)
-      if (old && JSON.stringify(old) === JSON.stringify(match)) {
-        const desired = { ...match, hostPort: observed.hostPort, containerPort: observed.containerPort, protocol: observed.protocol }
-        if (JSON.stringify(desired) !== JSON.stringify(match)) { Object.assign(match, desired); changed = true }
-      }
+    const exact = next.ports.find((port) => !matchedCurrentPorts.has(port.id) && samePort(port, observed))
+    if (exact) {
+      matchedCurrentPorts.add(exact.id)
+      if (oldPortsById.has(exact.id)) matchedOldPorts.add(exact.id)
       continue
     }
-    const conflict = next.ports.some((port) =>
+    const old = oldPorts.find((port) => !matchedOldPorts.has(port.id) && samePortIdentity(port, observed))
+    if (old) {
+      const current = currentPortsById.get(old.id)
+      if (current && samePort(current, old)) {
+        current.hostPort = observed.hostPort
+        current.containerPort = observed.containerPort
+        current.protocol = observed.protocol
+        matchedOldPorts.add(old.id)
+        matchedCurrentPorts.add(current.id)
+        changed = true
+        continue
+      }
+      if (current) {
+        manual += 1
+        matchedOldPorts.add(old.id)
+        matchedCurrentPorts.add(current.id)
+        continue
+      }
+    }
+    const staleOwned = (port: InventoryPort) => {
+      const oldPort = oldPortsById.get(port.id)
+      return Boolean(oldPort && !matchedOldPorts.has(oldPort.id) && samePort(port, oldPort))
+    }
+    const conflict = next.ports.some((port) => !staleOwned(port) && (
       (observed.hostPort !== undefined && port.hostPort === observed.hostPort) ||
-      (port.containerPort === observed.containerPort && port.protocol === observed.protocol))
+      (port.containerPort === observed.containerPort && port.protocol === observed.protocol)))
     if (conflict) { conflicts += 1; continue }
     next.ports.push({ ...observed, id: randomUUID() })
     changed = true
   }
+  for (const old of oldPorts) {
+    if (matchedOldPorts.has(old.id)) continue
+    const current = currentPortsById.get(old.id)
+    if (!current || !portRemovalSafe(current, old)) { if (current) manual += 1; continue }
+    next.ports = next.ports.filter((port) => port.id !== old.id)
+    changed = true
+  }
 
-  const previousPaths = new Map((previous?.paths ?? []).map((item) => [item.id, item]))
+  const oldPaths = previous?.paths ?? []
+  const oldPathsById = new Map(oldPaths.map((item) => [item.id, item]))
+  const currentPathsById = new Map(next.paths.map((item) => [item.id, item]))
+  const matchedOldPaths = new Set<string>()
+  const matchedCurrentPaths = new Set<string>()
   for (const observed of candidate.paths) {
     if (isSensitiveHostPath(observed.hostPath)) { secretMounts += 1; continue }
-    const match = next.paths.find((item) => item.hostPath === observed.hostPath && item.containerPath === observed.containerPath)
-    if (match) {
-      const old = previousPaths.get(match.id)
-      if (!match.purpose && observed.purpose) { match.purpose = observed.purpose; changed = true }
-      else if (old && match.purpose === old.purpose && observed.purpose && match.purpose !== observed.purpose) { match.purpose = observed.purpose; changed = true }
-      else if (old && match.purpose !== old.purpose) manual += 1
+    const exact = next.paths.find((item) => !matchedCurrentPaths.has(item.id) && item.hostPath === observed.hostPath && item.containerPath === observed.containerPath)
+    if (exact) {
+      matchedCurrentPaths.add(exact.id)
+      const old = oldPathsById.get(exact.id)
+      if (old) {
+        matchedOldPaths.add(old.id)
+        if (pathIdentityOwned(exact, old) && exact.readOnly !== observed.readOnly) { exact.readOnly = observed.readOnly; changed = true }
+        else if (exact.readOnly !== observed.readOnly) manual += 1
+      }
+      if (!exact.purpose && observed.purpose) { exact.purpose = observed.purpose; changed = true }
       continue
+    }
+    const old = oldPaths.find((item) => !matchedOldPaths.has(item.id) && item.containerPath === observed.containerPath)
+    if (old) {
+      const current = currentPathsById.get(old.id)
+      if (current && pathIdentityOwned(current, old)) {
+        current.hostPath = observed.hostPath
+        current.readOnly = observed.readOnly
+        if (!current.purpose && observed.purpose) current.purpose = observed.purpose
+        matchedOldPaths.add(old.id)
+        matchedCurrentPaths.add(current.id)
+        changed = true
+        continue
+      }
+      if (current) {
+        manual += 1
+        matchedOldPaths.add(old.id)
+        matchedCurrentPaths.add(current.id)
+        continue
+      }
     }
     if (next.paths.some((item) => item.containerPath === observed.containerPath)) { conflicts += 1; continue }
     next.paths.push({ ...observed, id: randomUUID() })
+    changed = true
+  }
+  for (const old of oldPaths) {
+    if (matchedOldPaths.has(old.id)) continue
+    const current = currentPathsById.get(old.id)
+    if (!current || !pathRemovalSafe(current, old)) { if (current) manual += 1; continue }
+    next.paths = next.paths.filter((item) => item.id !== old.id)
     changed = true
   }
 
@@ -440,6 +522,11 @@ function reconcile(
   return { service, changed, manual, conflicts, secretMounts }
 }
 
+/**
+ * Fingerprint of fields written from discovery. purpose and description are
+ * retained only to avoid removing a user-edited child on a later sync; the
+ * reconciliation logic never writes them from this snapshot.
+ */
 function observedSnapshot(service: { ports: InventoryPort[]; paths: InventoryPath[] }, candidate: PortainerServiceCandidate): ObservedSnapshot {
   return {
     dockerImage: candidate.dockerImage,

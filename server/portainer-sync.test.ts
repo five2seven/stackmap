@@ -31,6 +31,14 @@ function manualService(overrides: Record<string, unknown> = {}) {
   }
 }
 
+function hostRecord(overrides: Record<string, unknown> = {}) {
+  const timestamp = '2026-12-15T12:00:00.000Z'
+  return {
+    id: 'host-1', name: 'OMV', type: 'nas' as const, ipAddress: '', operatingSystem: 'Linux', notes: '',
+    createdAt: timestamp, updatedAt: timestamp, ...overrides,
+  }
+}
+
 function client(containers: () => Promise<DockerContainer[]>, environments: Array<{ id: number; name: string; containerEngine: string; publicUrl: string }> = [{ id: 1, name: 'OMV', containerEngine: 'docker', publicUrl: origin }]): PreviewClient {
   return {
     environments: vi.fn(async () => environments),
@@ -206,8 +214,100 @@ describe('PortainerSyncService', () => {
     synced.stop()
   })
 
-  it('persists explicit unknown observations for manual and legacy records', async () => {
+  it('updates a changed owned port in place instead of appending a duplicate', async () => {
     const { repository } = fixture()
+    let current = [container({ ports: [{ privatePort: 80, publicPort: 8080, type: 'tcp', ip: '0.0.0.0' }] })]
+    const synced = service(repository, client(async () => current))
+    await synced.syncNow()
+    const original = repository.listServices()[0].ports[0]
+
+    current = [container({ id: 'container-2', ports: [{ privatePort: 80, publicPort: 9090, type: 'tcp', ip: '0.0.0.0' }] })]
+    await synced.syncNow()
+
+    const ports = repository.listServices()[0].ports
+    expect(ports).toHaveLength(1)
+    expect(ports[0]).toMatchObject({ id: original.id, hostPort: 9090, containerPort: 80, protocol: 'tcp' })
+    synced.stop()
+  })
+
+  it('never overwrites a manually changed port on repeated sync', async () => {
+    const { repository } = fixture()
+    const current = [container({ ports: [{ privatePort: 80, publicPort: 8080, type: 'tcp', ip: '0.0.0.0' }] })]
+    const synced = service(repository, client(async () => current))
+    await synced.syncNow()
+    const observed = repository.listServices()[0]
+    const { revision, ...record } = observed
+    repository.updateService({ ...record, ports: record.ports.map((port) => ({ ...port, hostPort: 9091 })) }, revision)
+
+    const second = await synced.syncNow()
+    await synced.syncNow()
+    expect(repository.listServices()[0].ports).toHaveLength(1)
+    expect(repository.listServices()[0].ports[0].hostPort).toBe(9091)
+    expect(second.summary.manualFieldsPreserved).toBeGreaterThanOrEqual(1)
+    expect(repository.listServices()[0].ports[0].hostPort).toBe(9091)
+    synced.stop()
+  })
+
+  it('removes stale observed ports and paths but keeps untouched services', async () => {
+    const { repository } = fixture()
+    let current = [container({
+      ports: [{ privatePort: 80, publicPort: 8080, type: 'tcp', ip: '0.0.0.0' }],
+      mounts: [{ type: 'bind', source: '/srv/config', destination: '/config', readWrite: true }],
+    })]
+    const synced = service(repository, client(async () => current))
+    await synced.syncNow()
+    expect(repository.listServices()[0]).toMatchObject({ ports: [expect.objectContaining({ hostPort: 8080 })], paths: [expect.objectContaining({ containerPath: '/config' })] })
+
+    current = [container({ id: 'container-2' })]
+    await synced.syncNow()
+    const repaired = repository.listServices()[0]
+    expect(repaired.ports).toEqual([])
+    expect(repaired.paths).toEqual([])
+    expect(repository.listServices()).toHaveLength(1)
+    synced.stop()
+  })
+
+  it('updates owned readOnly state and preserves a manual purpose', async () => {
+    const { repository } = fixture()
+    let readWrite = true
+    let mounts = () => [{ type: 'bind' as const, source: '/srv/config', destination: '/config', readWrite }]
+    const synced = service(repository, client(async () => [container({ mounts: mounts() })]))
+    await synced.syncNow()
+    const first = repository.listServices()[0]
+    expect(first.paths[0]).toMatchObject({ readOnly: false, purpose: 'Configuration' })
+
+    readWrite = false
+    await synced.syncNow()
+    const readOnlyUpdated = repository.listServices()[0]
+    expect(readOnlyUpdated.paths).toHaveLength(1)
+    expect(readOnlyUpdated.paths[0]).toMatchObject({ id: first.paths[0].id, readOnly: true })
+
+    const { revision, ...record } = readOnlyUpdated
+    repository.updateService({ ...record, paths: record.paths.map((item) => ({ ...item, purpose: 'My custom purpose' })) }, revision)
+    mounts = () => []
+    await synced.syncNow()
+    const preserved = repository.listServices()[0]
+    expect(preserved.paths).toHaveLength(1)
+    expect(preserved.paths[0].purpose).toBe('My custom purpose')
+    synced.stop()
+  })
+
+  it('adopts an unambiguous existing host and service on the first sync', async () => {
+    const { repository } = fixture()
+    const host = repository.createHost(hostRecord())
+    const existing = repository.createService(manualService({ containerName: 'web', hostId: host.id }))
+    const synced = service(repository, client(async () => [container({ names: ['/web'] })]))
+
+    const status = await synced.syncNow()
+
+    expect(repository.listHosts()).toHaveLength(1)
+    expect(repository.listServices()).toHaveLength(1)
+    expect(repository.listServices()[0].id).toBe(existing.id)
+    expect(status.summary).toMatchObject({ createdHosts: 0, createdServices: 0 })
+    synced.stop()
+  })
+
+  it('persists explicit unknown observations for manual and legacy records', async () => {    const { repository } = fixture()
     const manual = repository.createService(manualService())
     const legacy = repository.createService(manualService({ id: 'legacy-service', containerName: 'legacy' }))
     const timestamp = '2026-12-15T12:00:00.000Z'
