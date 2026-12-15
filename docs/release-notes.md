@@ -1,5 +1,32 @@
 # Release Notes
 
+## StackMap v1.5.0
+
+### Highlights
+
+- Adds opt-in, read-only Portainer reconciliation. When configured with a server-side read-only Portainer API token, StackMap polls every five minutes by default and offers a manual **Sync now** action.
+- Container identity is based on the stable container name rather than the Docker container ID, so a recreated container updates its existing StackMap record instead of creating a duplicate.
+- Fields are owned separately: a value is refreshed only when it still matches what StackMap last observed. Values you changed manually are preserved and reported.
+- Named volumes are not turned into invented bind paths, containers with no mounts produce no paths, and containers that disappear are reported as no longer observed without being deleted or retired.
+- Sync is disabled by default and requires `STACKMAP_PORTAINER_URL`, `STACKMAP_PORTAINER_TOKEN`, and `STACKMAP_PORTAINER_SYNC_ENABLED=true`. `STACKMAP_PORTAINER_SYNC_INTERVAL_MS` configures polling between one minute and 24 hours.
+
+### Upgrade guidance
+
+Before upgrading, download a server JSON backup and stop StackMap cleanly to make a cold backup of the complete `/config` directory. Version 1.5.0 adds database schema migration 5 for reconciliation state. The migration is forward-only: after it runs, an older image cannot open the database, so rollback requires the matching cold backup and the previous image. Existing inventory, Portainer provenance, and portable backup schema version 1 remain compatible.
+
+Use a least-privilege, read-only Portainer token. Leave sync unset to keep the previous manual import behavior. The public demo has no sync and no browser persistence.
+
+### Known limitations
+
+- Reconciliation is read-only toward Portainer and never deletes or retires StackMap services.
+- Renaming a container creates a new identity; the old record is retained and reported missing.
+- Portainer environments must be reachable with the configured token. A partial or failed discovery makes no inventory changes.
+- Published container validation covers Linux/amd64; ARM64 remains unvalidated.
+
+### Validation
+
+Release-candidate validation covers identity across recreation, manual ownership, named volumes and no-mount containers, secret-mount exclusion, partial-failure rollback, exponential backoff and reset, no auto-delete, capacity and projected-data bounds, API token non-exposure, complete application and demo suites, production and demo builds, and Linux/amd64 container validation.
+
 ## StackMap v1.4.0
 
 ### Highlights

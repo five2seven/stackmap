@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { Host, Service } from '../domain/types'
 import { PortainerImportPanel } from './PortainerImportPanel'
+import { PortainerSyncPanel } from './PortainerSyncPanel'
 import { DockerImportPanel } from './DockerImportPanel'
 import { ComposeImportPanel } from './ComposeImportPanel'
 import { dockerImportClient } from '../data/dockerImport'
@@ -61,7 +62,7 @@ export function DiscoveryPanel({ hosts, services, onImported }: Props) {
         </div>
       </div>
       <div id={`discovery-panel-${activeSource}`} role="tabpanel" aria-labelledby={`discovery-tab-${activeSource}`}>
-        {activeSource === 'portainer' && <PortainerImportPanel hosts={hosts} services={services} onImported={onImported} />}
+        {activeSource === 'portainer' && <><PortainerSyncPanel /><PortainerImportPanel hosts={hosts} services={services} onImported={onImported} /></>}
         {activeSource === 'docker' && <DockerImportPanel hosts={hosts} services={services} onImported={onImported} />}
         {activeSource === 'compose' && <ComposeImportPanel hosts={hosts} services={services} onImported={onImported} />}
       </div>

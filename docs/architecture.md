@@ -29,6 +29,8 @@ Compose YAML import parses text on the server with the `yaml` library in core sc
 
 Themes are resolved in the frontend as light, dark, or system. Production persists the preference in browser storage and follows system changes while the preference is `system`. The static demo keeps the preference in memory only, preserving its no-persistence isolation.
 
+Portainer reconciliation is opt-in and server-mediated. A least-privilege token is read from server configuration and never reaches the browser. Discovery completes for every environment before a single SQLite transaction applies a plan, so a partial or failed discovery changes no inventory. Stable identity is the normalized container name; container recreation updates the same service through reconciliation records while the old container binding remains provenance. Per-service observed snapshots distinguish StackMap-written values from manual edits: a value is refreshed only when it still matches the last observed value. New ports, mounts, and purposes are filled only when absent, and no service or path is ever removed or retired. Named volumes are skipped rather than converted to bind paths, no-mount containers produce no paths, and sensitive mount sources are excluded. Failures are recorded with exponential backoff, and the 5-minute default interval plus a manual Sync now action are exposed through status-only API routes.
+
 ## Data and application behavior
 
 The existing host, service, port, path, dependency, validation, deletion, search, filter, Port Map, and Path Map behavior remains unless an approved migration task explicitly changes it. Derived maps remain projections of the authoritative inventory rather than separately persisted datasets.

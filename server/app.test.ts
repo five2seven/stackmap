@@ -29,14 +29,14 @@ describe('server application', () => {
     const app = await fixture()
     expect((await app.inject('/health')).json()).toEqual({
       status: 'ok',
-      applicationVersion: '1.4.0',
-      databaseSchemaVersion: 4,
+      applicationVersion: '1.5.0',
+      databaseSchemaVersion: 5,
       datastoreAuthority: 'sqlite',
     })
     expect((await app.inject('/api/v1/meta')).json()).toMatchObject({
       application: 'stackmap',
       datastoreAuthority: 'sqlite',
-      schemaVersion: 4,
+      schemaVersion: 5,
     })
     await app.close()
   })
@@ -53,7 +53,7 @@ describe('server application', () => {
     expect(response.statusCode).toBe(503)
     expect(response.json()).toEqual({
       status: 'unavailable',
-      applicationVersion: '1.4.0',
+      applicationVersion: '1.5.0',
       databaseSchemaVersion: null,
       datastoreAuthority: 'sqlite',
     })

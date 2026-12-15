@@ -1,33 +1,30 @@
 # StackMap Current Task
 
-## Theme and infrastructure discovery
+## Portainer reconciliation and personal inventory repair
 
-- **Status:** Complete (implementation). PR #57. Release is the separate authorized Tracker task `413487e4-3560-4e1b-8730-9c9ec8724905`.
-- **Tracker task:** `3ae9135f-b618-40a4-8a0d-fd8b2372409f` - StackMap - dark mode and infrastructure discovery
-- **Authoritative plan:** Project Tracker document `stackmap/theme-and-connections.md`
-- **Implementation branch:** `codex/theme-and-discovery`
+- **Status:** In progress (implementation on a draft PR; production schema change and release gated)
+- **Tracker task:** `caf7da88-55a0-4dd9-8316-70a216ad6df0` - StackMap - repair personal inventory and continuous Portainer reconciliation
+- **Authoritative plan:** Project Tracker task payload for `caf7da88-55a0-4dd9-8316-70a216ad6df0`
+- **Implementation branch:** `codex/portainer-continuous-reconciliation`
 - **Datastore authority:** SQLite at `/config/stackmap.db` remains the sole production-authoritative inventory and provenance datastore.
-- **Goal:** Add light/dark/system themes and unified discovery that retains Portainer and adds restricted Docker Engine inventory plus safe Compose YAML paste/upload, reusing the existing preview, duplicate protection, and explicit create-only confirmation.
+- **Goal:** Repair the live personal inventory through the existing revision-safe API, then add opt-in read-only Portainer reconciliation to the existing application as a reviewable draft PR.
 
 ### Scope
 
-- Theme: light, dark, and system preferences across the production and demo UIs, persisted only in production; the public demo keeps session-only state and its no-persistence isolation.
-- Discovery UI: one panel with Portainer, Docker, and Compose tabs, each gated by its server status endpoint. Portainer remains the default tab.
-- Docker: operator-configured targets via `STACKMAP_DOCKER_TARGETS`; fixed inventory-only endpoints; explicit field allowlist; no raw socket, generic proxy, client-supplied URL, or secret collection.
-- Compose: server-side safe YAML parsing with no execution or interpolation; explicit field allowlist that ignores secrets, configs, labels, commands, and environment; host-scoped preview; create-only import with duplicate and revision guards.
-- Preserve existing SQLite data, manual fields, Portainer behavior, backup/restore, and demo isolation. No broader synchronization or other providers.
+- Phase A (live, separate evidence): match existing StackMap records to actual Portainer/Docker containers unambiguously, back up first, and fill only missing observed fields, mounts, ports, and conservative purposes. Preserve manual fields, never delete or retire, exclude secret mounts, and document exceptions.
+- Phase B (code): opt-in sync with a server-side least-privilege Portainer token, default five-minute configurable polling, **Sync now**, stable identity across container recreation, observed-versus-manual ownership, named-volume and no-mount semantics, status and backoff visibility, no inventory changes on partial or failed discovery, and no automatic delete or retire.
+- Preserve existing manual import, backup/restore, SQLite authority, and demo isolation. No Docker socket or unrestricted proxy.
 
 ### Explicit exclusions
 
-No Docker socket access, generic Docker passthrough, unauthenticated remote Docker over plain HTTP, SSH/Podman/Proxmox/Kubernetes providers, polling, background refresh, automatic import, update/overwrite import, authentication or accounts, cloud sync, release, deployment, DNS, or credential changes.
+No new credentials or permissions without approval, no production deployment of the schema change or release without explicit authorization, no public exposure, DNS change, history rewrite, or unrelated infrastructure change. No real inventory or secrets in Git, PRs, or logs.
 
 ### Validation
 
-- `npm run lint`, `npm test`, `npm run build`, `npm run build:demo`, applicable production and demo E2E, and `git diff --check`.
-- Focused server tests for Docker target validation, Docker projection/redaction, Compose parsing and confirmation, and the API error mappings.
-- Focused frontend tests for theme resolution/persistence, Compose conflict recomputation, and DiscoveryPanel source gating.
+- `npm run lint`, `npm test`, `npm run build`, `npm run build:demo`, production and demo E2E, `npm audit --omit=dev`, and `git diff --check`.
+- Focused tests for identity across recreation, manual ownership, named volumes, no-mount and secret mounts, partial-failure rollback, backoff/reset, no auto-delete, token non-exposure, migration 5, and API status/trigger behavior.
+- Container validation covers migration 5 and the full deployment, backup, upgrade, and failure paths on the draft PR CI.
 
 ### Prior plan
 
-The StackMap v1.3.0 Portainer bind-mount purpose-inference plan in
-`docs/v1.3.0-portainer-bind-mount-purpose-inference-plan.md` is Complete and released. This task preserves that behavior.
+The StackMap v1.4.0 theme and discovery task is Complete and released. This task preserves that behavior.

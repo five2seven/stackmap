@@ -135,6 +135,35 @@ const portainerProvenanceSchemaSql = `
   CREATE INDEX portainer_container_bindings_service_idx ON portainer_container_bindings(service_id);
 `
 
+const portainerSyncSchemaSql = `
+  CREATE TABLE portainer_sync_state (
+    origin TEXT PRIMARY KEY,
+    last_attempt_at TEXT,
+    last_success_at TEXT,
+    last_error TEXT NOT NULL DEFAULT '',
+    consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+    next_attempt_at TEXT,
+    summary_json TEXT NOT NULL DEFAULT '{}'
+  ) STRICT;
+
+  CREATE TABLE portainer_sync_services (
+    origin TEXT NOT NULL,
+    environment_id INTEGER NOT NULL CHECK (environment_id > 0),
+    identity TEXT NOT NULL,
+    container_id TEXT NOT NULL,
+    service_id TEXT REFERENCES services(id) ON UPDATE CASCADE ON DELETE CASCADE,
+    observed_json TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    missing_since TEXT,
+    PRIMARY KEY (origin, environment_id, identity),
+    CHECK (length(trim(origin)) > 0),
+    CHECK (length(trim(identity)) > 0),
+    CHECK (length(trim(container_id)) > 0)
+  ) STRICT;
+
+  CREATE INDEX portainer_sync_services_service_idx ON portainer_sync_services(service_id);
+`
+
 export function migrationChecksum(version: number, name: string, definition: string): string {
   return createHash('sha256').update(`${version}\0${name}\0${definition}`).digest('hex')
 }
@@ -178,6 +207,14 @@ export const databaseMigrations: readonly Migration[] = [
     checksum: migrationChecksum(4, 'Portainer import provenance', portainerProvenanceSchemaSql),
     apply(connection: Database.Database) {
       connection.exec(portainerProvenanceSchemaSql)
+    },
+  },
+  {
+    version: 5,
+    name: 'Portainer reconciliation state',
+    checksum: migrationChecksum(5, 'Portainer reconciliation state', portainerSyncSchemaSql),
+    apply(connection: Database.Database) {
+      connection.exec(portainerSyncSchemaSql)
     },
   },
 ] as const

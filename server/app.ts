@@ -14,6 +14,8 @@ import { DockerDiscoveryService, dockerApiError, type DockerFetcher } from './do
 import { registerDockerApi } from './docker-api.js'
 import { ComposePreviewService } from './compose.js'
 import { composeApiError, registerComposeApi } from './compose-api.js'
+import { PortainerSyncService } from './portainer-sync.js'
+import { portainerSyncApiError, registerPortainerSyncApi } from './portainer-sync-api.js'
 
 export interface BuildAppOptions {
   database: StackMapDatabase
@@ -21,6 +23,9 @@ export interface BuildAppOptions {
   logger?: boolean
   portainerUrl?: string
   portainerFetcher?: PortainerFetcher
+  portainerToken?: string
+  portainerSyncEnabled?: boolean
+  portainerSyncIntervalMs?: number
   dockerTargets?: DockerTargetConfig[]
   dockerFetcher?: DockerFetcher
 }
@@ -41,6 +46,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       if (composeError) return reply.code(composeError.status).send({ error: { code: composeError.code, message: composeError.message, requestId: request.id } })
       const dockerError = dockerApiError(error)
       if (dockerError) return reply.code(dockerError.status).send({ error: { code: dockerError.code, message: dockerError.message, requestId: request.id } })
+      const syncError = portainerSyncApiError(error)
+      if (syncError) return reply.code(syncError.status).send({ error: { code: syncError.code, message: syncError.message, requestId: request.id } })
       const portainerError = portainerApiError(error)
       if (portainerError) return reply.code(portainerError.status).send({ error: { code: portainerError.code, message: portainerError.message, requestId: request.id } })
       return sendApiError(error, request, reply)
@@ -89,9 +96,18 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   }))
   registerInventoryApi(app, inventoryRepository)
   registerBackupApi(app, inventoryRepository, options.database.installationId)
-  registerPortainerApi(app, options.portainerUrl
-    ? new PortainerPreviewService(new PortainerClient(options.portainerUrl, options.portainerFetcher), () => inventoryRepository.inventorySnapshot(), Date.now, undefined, options.portainerUrl, inventoryRepository)
+  const portainerClient = options.portainerUrl ? new PortainerClient(options.portainerUrl, options.portainerFetcher) : undefined
+  registerPortainerApi(app, portainerClient
+    ? new PortainerPreviewService(portainerClient, () => inventoryRepository.inventorySnapshot(), Date.now, undefined, options.portainerUrl, inventoryRepository)
     : undefined)
+  const portainerSync = portainerClient && options.portainerToken && options.portainerSyncEnabled
+    ? new PortainerSyncService(portainerClient, options.portainerToken, inventoryRepository, options.portainerUrl!, { intervalMs: options.portainerSyncIntervalMs })
+    : undefined
+  registerPortainerSyncApi(app, portainerSync)
+  if (portainerSync) {
+    portainerSync.start()
+    app.addHook('onClose', async () => portainerSync.stop())
+  }
   registerComposeApi(app, new ComposePreviewService(() => inventoryRepository.inventorySnapshot(), inventoryRepository))
   registerDockerApi(app, options.dockerTargets?.length
     ? new DockerDiscoveryService(options.dockerTargets, () => inventoryRepository.inventorySnapshot(), inventoryRepository, options.dockerFetcher)

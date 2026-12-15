@@ -256,6 +256,16 @@ checks guard the boundary, and no fallback or synchronization path exists betwee
 
 **Consequences:** The production theme survives visits; the demo can switch appearance but resets on refresh and continues to avoid browser-storage persistence.
 
+## ADR-012: Opt-in read-only Portainer reconciliation
+
+**Status:** Accepted
+
+**Context:** Users want their inventory to stay current when Portainer changes, without running another importer or exposing credentials to the browser. Automatic reconciliation can also overwrite hand-curated data or delete records when discovery is incomplete.
+
+**Decision:** Add disabled-by-default reconciliation driven by a server-side, least-privilege Portainer token. Complete all environment discovery before applying one transactional plan; any failure changes no inventory. Identify a container by normalized name rather than container ID so recreation keeps one record. Store the last observed snapshot per service and refresh a field only while the current value still equals it; fill empty fields and new ports/paths, but never remove items, delete services, or set `retired`. Skip named volumes and sensitive mount sources, and represent no-mount containers with no paths. Record failures with exponential backoff and expose only status through the API. Poll every five minutes by default, configurable from one minute to 24 hours, with a manual Sync now action. Add migration 5 for reconciliation state, gated for production deployment.
+
+**Consequences:** Inventory becomes current without credential exposure or Docker socket access. Manual edits win over observed values, disappeared containers are reported but retained, and partial discovery is safe. A forward-only schema migration means rollback requires a matching cold backup and the previous image. The demo build remains isolated.
+
 ## New decision template
 
 Copy this section for future decisions:

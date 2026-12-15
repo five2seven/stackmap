@@ -355,7 +355,7 @@ function projectEnvironments(value: unknown): PortainerEndpoint[] {
     }
   })
 }
-function isDockerCompatibleEnvironment(environment: PortainerEndpoint): boolean {
+export function isDockerCompatibleEnvironment(environment: PortainerEndpoint): boolean {
   const containerEngine = environment.containerEngine.trim().toLowerCase()
   if (environment.type !== undefined && !DOCKER_ENVIRONMENT_TYPES.has(environment.type)) return false
   return containerEngine === 'docker' || (containerEngine === '' && environment.type === LOCAL_DOCKER_ENVIRONMENT_TYPE)
