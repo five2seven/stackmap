@@ -226,9 +226,10 @@ export class PortainerSyncService {
             ? inventory.services.find((item) => item.id === binding.serviceId)
             : undefined
         if (!existing) {
-          const nameMatches = inventory.services.filter((item) => item.hostId === hostId && item.containerName.trim().toLowerCase() === identity)
-          if (nameMatches.length === 1) existing = nameMatches[0]
-          else if (nameMatches.length > 1) { summary.conflicts += 1; continue }
+          const nameMatches = inventory.services.filter((item) => item.containerName.trim().toLowerCase() === identity)
+          const onHost = nameMatches.filter((item) => item.hostId === hostId)
+          if (onHost.length === 1) existing = onHost[0]
+          else if (nameMatches.length > 0) { summary.conflicts += 1; continue }
         }
 
         let serviceId: string
@@ -316,11 +317,21 @@ export class PortainerSyncService {
   ): string | undefined {
     const bound = bindings.environments.find((item) => item.environmentId === environmentId)?.hostId
     if (bound && inventory.hosts.some((item) => item.id === bound)) return bound
+    const byAddress = candidate.ipAddress
+      ? inventory.hosts.filter((item) => item.ipAddress === candidate.ipAddress)
+      : []
+    if (byAddress.length === 1) {
+      hosts.push({ environmentId, hostId: byAddress[0].id })
+      return byAddress[0].id
+    }
+    if (byAddress.length > 1) {
+      summary.hostConflicts += 1
+      return undefined
+    }
     const nameMatches = inventory.hosts.filter((item) => item.name.trim().toLowerCase() === candidate.name.trim().toLowerCase())
-    const matches = candidate.ipAddress ? nameMatches.filter((item) => item.ipAddress === candidate.ipAddress) : nameMatches
-    if (matches.length === 1) {
-      hosts.push({ environmentId, hostId: matches[0].id })
-      return matches[0].id
+    if (nameMatches.length === 1) {
+      hosts.push({ environmentId, hostId: nameMatches[0].id })
+      return nameMatches[0].id
     }
     if (nameMatches.length > 1) {
       summary.hostConflicts += 1
@@ -533,7 +544,7 @@ function observedSnapshot(service: { ports: InventoryPort[]; paths: InventoryPat
     network: candidate.network,
     status: candidate.status,
     ports: service.ports.filter((port) => candidate.ports.some((observed) => samePort(port, observed))),
-    paths: service.paths.filter((item) => candidate.paths.some((observed) => observed.hostPath === item.hostPath && observed.containerPath === item.containerPath)),
+    paths: service.paths.filter((item) => !isSensitiveHostPath(item.hostPath) && candidate.paths.some((observed) => observed.hostPath === item.hostPath && observed.containerPath === item.containerPath)),
   }
 }
 

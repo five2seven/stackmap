@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 1.5.1
+
+### Fixed
+
+- Reuse an existing StackMap host by IP address before name during the first Portainer sync, avoiding a duplicate host when Portainer's environment label differs.
+- Do not create a second service for a container name that is already recorded on another host; report the conflict instead.
+- Never capture pre-existing sensitive mount paths (such as the Docker socket) as sync-owned, so repeated sync cannot remove them, and keep the second cycle idempotent.
+
 ## 1.5.0
 
 ### Added
