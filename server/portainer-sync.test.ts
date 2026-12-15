@@ -307,6 +307,23 @@ describe('PortainerSyncService', () => {
     synced.stop()
   })
 
+  it('preserves an existing Docker socket path across repeated sync', async () => {
+    const { repository } = fixture()
+    const host = repository.createHost(hostRecord())
+    const socket = { id: 'socket', hostPath: '/var/run/docker.sock', containerPath: '/var/run/docker.sock', purpose: '', readOnly: false }
+    const existing = repository.createService(manualService({ containerName: 'web', hostId: host.id, paths: [socket] }))
+    const synced = service(repository, client(async () => [container({
+      mounts: [{ type: 'bind', source: '/var/run/docker.sock', destination: '/var/run/docker.sock', readWrite: true }],
+    })]))
+
+    await synced.syncNow()
+    await synced.syncNow()
+
+    const current = repository.listServices().find((item) => item.id === existing.id)!
+    expect(current.paths).toEqual([socket])
+    synced.stop()
+  })
+
   it('persists explicit unknown observations for manual and legacy records', async () => {    const { repository } = fixture()
     const manual = repository.createService(manualService())
     const legacy = repository.createService(manualService({ id: 'legacy-service', containerName: 'legacy' }))
