@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { openDatabase, type StackMapDatabase } from './database.js'
-import { inferBindMountPurpose, PortainerClient, PortainerError, PortainerPreviewService } from './portainer.js'
+import { classifyContainerExposure, inferBindMountPurpose, PortainerClient, PortainerError, PortainerPreviewService } from './portainer.js'
 import { SqliteInventoryRepository, type InventorySnapshot } from './repository.js'
 
 const emptyInventory = (): InventorySnapshot => ({ revision: 4, hosts: [], services: [] })
@@ -28,7 +28,7 @@ function fixtures() {
       Ports: [{ PrivatePort: 80, PublicPort: 8080, Type: 'tcp', IP: '127.0.0.1' }, { PrivatePort: 53, Type: 'sctp', IP: '' }],
       Mounts: [{ Type: 'bind', Source: '/srv/web', Destination: '/data', RW: false }, { Type: 'volume', Source: '/var/lib/docker/secret', Destination: '/cache', RW: true }],
       NetworkSettings: { Networks: { frontend: {}, backend: {} } },
-      Labels: { password: 'do-not-return' }, Env: ['TOKEN=do-not-return'],
+      Labels: { password: 'do-not-return', 'com.docker.compose.project': 'stack', 'com.docker.compose.service': 'web', 'com.docker.compose.depends_on': 'db:service_started:false' }, Env: ['TOKEN=do-not-return'],
     }],
   }
 }
@@ -43,6 +43,18 @@ describe('Portainer discovery', () => {
     ['config', ''], [String.raw`C:\config`, ''], ['/', ''], ['', ''],
   ])('infers a conservative purpose for container path %j', (containerPath, expected) => {
     expect(inferBindMountPurpose(containerPath)).toBe(expected)
+  })
+
+  it.each([
+    ['loopback-only published', { state: 'running', networks: ['bridge'], ports: [{ privatePort: 80, publicPort: 8080, type: 'tcp', ip: '127.0.0.1' }] }, 'local'],
+    ['all-interface published', { state: 'running', networks: ['bridge'], ports: [{ privatePort: 80, publicPort: 8080, type: 'tcp', ip: '0.0.0.0' }] }, 'unknown'],
+    ['LAN-address published', { state: 'running', networks: ['bridge'], ports: [{ privatePort: 80, publicPort: 8080, type: 'tcp', ip: '192.168.1.191' }] }, 'unknown'],
+    ['unpublished on a bridge network', { state: 'running', networks: ['bridge'], ports: [{ privatePort: 80, type: 'tcp', ip: '' }] }, 'local'],
+    ['unpublished on host networking', { state: 'running', networks: ['host'], ports: [] }, 'unknown'],
+    ['stopped container', { state: 'exited', networks: ['bridge'], ports: [] }, 'unknown'],
+    ['no network evidence', { state: 'running', networks: [], ports: [] }, 'unknown'],
+  ])('classifies exposure from verified evidence: %s', (_label, container, expected) => {
+    expect(classifyContainerExposure(container as Parameters<typeof classifyContainerExposure>[0])).toBe(expected)
   })
 
   it('accepts documented Docker endpoint types and rejects unsupported or non-Docker environments', async () => {
@@ -121,6 +133,9 @@ describe('Portainer discovery', () => {
     expect(requests.every(({ init }) => init.method === 'GET' && (init.headers as Record<string, string>)['X-API-Key'] === 'top-secret-token')).toBe(true)
     expect(JSON.stringify({ connected, preview })).not.toContain('top-secret-token')
     expect(JSON.stringify(preview)).not.toContain('do-not-return')
+    const [projected] = await new PortainerClient('https://portainer.example', fetcher).containers(7, 'top-secret-token')
+    expect(projected.compose).toEqual({ project: 'stack', service: 'web', dependsOn: ['db'], dependsOnDeclared: true })
+    expect(JSON.stringify(projected)).not.toContain('password')
     expect(preview.hosts[0]).toMatchObject({ name: 'docker-01', type: 'container-host', ipAddress: '192.0.2.10' })
     expect(preview.services[0]).toMatchObject({ name: 'web', status: 'active', exposure: 'local', network: '', dependencyIds: [] })
     expect(preview.services[0].networkOptions).toEqual(['backend', 'frontend'])

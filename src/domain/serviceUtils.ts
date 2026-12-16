@@ -5,9 +5,12 @@ export function missingServiceFields(service: Service): string[] {
   // A planned or retired record is intentionally not yet (or no longer) deployed.
   if (service.status === 'planned' || service.status === 'retired') return []
   const observation = service.observation
+  // A paused service is stopped: its runtime ports are not observable, so their
+  // absence is "not applicable now", not an incomplete record.
+  const stopped = service.status === 'paused'
   const missing: string[] = []
   if (!service.hostId) missing.push('host')
-  if (!service.ports.length && observation?.ports !== 'none') missing.push('ports')
+  if (!service.ports.length && observation?.ports !== 'none' && observation?.network !== 'host' && !stopped) missing.push('ports')
   if (
     !hasConfigurationPath(service.paths) &&
     observation?.mounts !== 'none' &&

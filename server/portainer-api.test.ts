@@ -175,7 +175,9 @@ describe('Portainer preview API', () => {
     expect(preview.services[0].ports.map(({ hostPort, containerPort, protocol }: { hostPort?: number; containerPort?: number; protocol: string }) => ({ hostPort, containerPort, protocol }))).toEqual(
       unpublishedPorts.map((containerPort) => ({ hostPort: undefined, containerPort, protocol: 'tcp' })),
     )
-    expect(preview.services[0].exposure).toBe('unknown')
+    // No host binding at all on a bridge network: internal-only, so local is
+    // proven. A published port on 0.0.0.0 would stay unknown instead.
+    expect(preview.services[0].exposure).toBe('local')
     expect(preview.services[0].conflicts.filter(({ code }: { code: string }) => code.includes('HOST_PORT'))).toEqual([])
 
     const imported = await app.inject({

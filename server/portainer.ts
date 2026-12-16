@@ -30,6 +30,7 @@ export type DockerInfo = { name: string; operatingSystem: string; osType: string
 export type DockerVersion = { version: string; apiVersion: string }
 export type DockerPort = { privatePort: number; publicPort?: number; type: string; ip: string }
 export type DockerMount = { type: string; source: string; destination: string; readWrite: boolean }
+export type DockerComposeMetadata = { project: string; service: string; dependsOn: string[]; dependsOnDeclared: boolean }
 export type DockerContainer = {
   id: string
   names: string[]
@@ -38,6 +39,7 @@ export type DockerContainer = {
   ports: DockerPort[]
   mounts: DockerMount[]
   networks: string[]
+  compose?: DockerComposeMetadata
 }
 
 export interface PreviewClient {
@@ -379,8 +381,22 @@ function projectContainers(value: unknown): DockerContainer[] {
       ports: array(record.Ports).map(projectPort),
       mounts: array(record.Mounts).map((mount) => { const m = object(mount); return { type: string(m.Type), source: string(m.Source), destination: string(m.Destination), readWrite: boolean(m.RW) } }),
       networks: Object.keys(networks).sort((a, b) => a.localeCompare(b)),
+      compose: projectCompose(record.Labels),
     }
   })
+}
+function projectCompose(value: unknown): DockerComposeMetadata | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const labels = value as Record<string, unknown>
+  const read = (key: string) => (typeof labels[key] === 'string' ? (labels[key] as string).trim() : '')
+  const project = read('com.docker.compose.project').slice(0, 255)
+  const service = read('com.docker.compose.service').slice(0, 255)
+  if (!project || !service) return undefined
+  const raw = read('com.docker.compose.depends_on').slice(0, 4096)
+  const dependsOn = [...new Set(raw.split(',')
+    .map((entry) => entry.split(':')[0].trim())
+    .filter((name) => /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/.test(name)))]
+  return { project, service, dependsOn, dependsOnDeclared: raw.length > 0 }
 }
 function projectPort(value: unknown): DockerPort {
   const port = object(value)
@@ -432,7 +448,7 @@ function mapContainer(environmentId: number, hostId: string, container: DockerCo
     id: randomUUID(), name, containerName: name, dockerImage: container.image, description: '', applicationUrl: '',
     status: ['running', 'restarting'].includes(container.state.toLowerCase()) ? 'active' : 'paused', hostId,
     internalUrl: '', ports, paths, network: networkOptions.length === 1 ? networkOptions[0] : '',
-    exposure: isLoopbackOnly(container.ports) ? 'local' : 'unknown', dependencyIds: [], notes: '',
+    exposure: classifyContainerExposure(container), dependencyIds: [], notes: '',
     createdAt: timestamp, updatedAt: timestamp, warnings, conflicts, alreadyBound,
   }
   if (alreadyBound) conflicts.push({ code: 'ALREADY_BOUND', message: 'This container was imported previously and is skipped by default.', blocking: true })
@@ -486,7 +502,27 @@ export function inferBindMountPurpose(containerPath: string): string {
   return ''
 }
 
-function isLoopbackOnly(ports: DockerPort[]) { const published = ports.filter((port) => port.publicPort !== undefined); return published.length > 0 && published.every((port) => ['127.0.0.1', '::1'].includes(port.ip)) }
+/**
+ * Exposure is a claim about reachability, so it is only set when the container
+ * data proves it. A published port on 0.0.0.0 or a LAN address proves neither
+ * LAN-only reachability nor the absence of public exposure, so it stays unknown.
+ */
+export function classifyContainerExposure(container: Pick<DockerContainer, 'ports' | 'networks' | 'state'>): InventoryService['exposure'] {
+  const running = ['running', 'restarting'].includes(container.state.trim().toLowerCase())
+  // Docker does not report a stopped container's port mappings, so nothing can be
+  // concluded about its exposure while it is stopped.
+  if (!running) return 'unknown'
+  const published = container.ports.filter((port) => port.publicPort !== undefined)
+  if (published.length > 0) {
+    // Loopback-only publishing is verified as not externally reachable. A binding on
+    // 0.0.0.0 or a LAN address proves neither LAN-only reachability nor public exposure.
+    return published.every((port) => ['127.0.0.1', '::1'].includes(port.ip)) ? 'local' : 'unknown'
+  }
+  // No host binding at all: reachable only from Docker networks. Host networking has no
+  // such boundary, so its reach cannot be classified from this data.
+  if (container.networks.includes('host')) return 'unknown'
+  return container.networks.length > 0 ? 'local' : 'unknown'
+}
 function parseLiteralIp(value: string) { if (!value) return ''; try { const parsed = new URL(value.includes('://') ? value : `https://${value}`); const host = parsed.hostname.replace(/^\[|\]$/g, ''); return isIP(host) ? host : '' } catch { return '' } }
 function opaqueToken() { return randomBytes(32).toString('base64url') }
 function object(value: unknown): Record<string, unknown> { if (!value || typeof value !== 'object' || Array.isArray(value)) invalid(); return value as Record<string, unknown> }

@@ -3,6 +3,7 @@ import type { InventoryPath, InventoryPort, InventoryService, NewInventoryServic
 import {
   isDockerCompatibleEnvironment,
   mapEnvironment,
+  type DockerComposeMetadata,
   type DockerContainer,
   type PortainerEndpoint,
   type PortainerHostCandidate,
@@ -52,9 +53,14 @@ interface ObservedSnapshot {
   dockerImage: string
   network: string
   status: InventoryService['status']
+  exposure?: InventoryService['exposure']
+  dependencyState?: 'none' | 'unknown' | 'explicit'
+  dependencyIds?: string[]
   ports: InventoryPort[]
   paths: InventoryPath[]
 }
+
+type DependencyDiscovery = { state: 'none' | 'unknown' | 'explicit'; targetIds: string[] }
 
 export interface PortainerSyncOptions {
   now?: () => number
@@ -137,6 +143,9 @@ export class PortainerSyncService {
         nextAttemptAt: plan.nextAttemptAt,
         summary: plan.summary,
       }
+      // Report the just-finished run: running is cleared before finally schedules the
+      // next attempt, so a successful "Sync now" response re-enables the action.
+      this.running = false
       return this.status()
     } catch (error) {
       const failures = this.state.consecutiveFailures + 1
@@ -206,6 +215,10 @@ export class PortainerSyncService {
       namedVolumesSkipped: 0,
       warnings: 0,
       hostConflicts: 0,
+      stoppedContainers: discovered.reduce((total, item) => total + item.containers.filter((container) => !['running', 'restarting'].includes(container.state.toLowerCase())).length, 0),
+      dependencyLinks: 0,
+      dependencyNone: 0,
+      dependencyUnknown: 0,
     }
 
     for (const { environment, containers, mapped } of discovered) {
@@ -214,6 +227,13 @@ export class PortainerSyncService {
       if (!hostId) continue
       reconciledEnvironmentIds.add(environment.id)
       const containersById = new Map(containers.map((container) => [container.id, container]))
+      const composeTargets = new Map<string, string[]>()
+      for (const container of containers) {
+        if (!container.compose) continue
+        const key = `${container.compose.project}\0${container.compose.service}`
+        const identity = normalizeIdentity((container.names[0] ?? container.id.slice(0, 12)).replace(/^\//, ''), container.id)
+        composeTargets.set(key, [...(composeTargets.get(key) ?? []), identity])
+      }
       for (const candidate of mapped.services) {
         const identity = normalizeIdentity(candidate.containerName, candidate.containerId)
         seen.add(`${environment.id}\0${identity}`)
@@ -233,10 +253,11 @@ export class PortainerSyncService {
         }
 
         let serviceId: string
+        const dependency = resolveDependencies(raw?.compose, composeTargets, inventory, hostId)
         if (existing) {
           const previous = record ? parseObserved(record.observed) : undefined
-          const reconciled = reconcile(existing, candidate, previous, now)
-          const observed = JSON.stringify(observedSnapshot(reconciled.service, candidate))
+          const reconciled = reconcile(existing, candidate, previous, now, dependency)
+          const observed = JSON.stringify(observedSnapshot(reconciled.service, candidate, dependency, reconciled.observedDependencyIds))
           services.push({
             environmentId: environment.id,
             identity,
@@ -253,18 +274,22 @@ export class PortainerSyncService {
           serviceId = existing.id
         } else {
           const created = createService(candidate, hostId, now)
+          created.dependencyIds = dependency.state === 'explicit' ? dependency.targetIds.filter((id) => id !== created.id) : []
           inventory.services.push({ ...created, revision: 1 })
           services.push({
             environmentId: environment.id,
             identity,
             containerId: candidate.containerId,
             create: created,
-            observed: JSON.stringify(observedSnapshot(created, candidate)),
+            observed: JSON.stringify(observedSnapshot(created, candidate, dependency, created.dependencyIds)),
           })
           summary.createdServices += 1
           summary.secretMountsSkipped += candidate.paths.filter((item) => isSensitiveHostPath(item.hostPath)).length
           serviceId = created.id
         }
+        if (dependency.state === 'explicit') summary.dependencyLinks += dependency.targetIds.filter((id) => id !== serviceId).length
+        else if (dependency.state === 'none') summary.dependencyNone += 1
+        else summary.dependencyUnknown += 1
         matchedServiceIds.add(serviceId)
         observations.push({ serviceId, ...classifyObservation(raw, attemptedAt) })
         summary.namedVolumesSkipped += candidate.warnings.filter(({ code }) => code === 'VOLUME_SKIPPED').length
@@ -407,7 +432,8 @@ function reconcile(
   candidate: PortainerServiceCandidate,
   previous: ObservedSnapshot | undefined,
   now: string,
-): { service: Omit<InventoryService, 'revision'>; changed: boolean; manual: number; conflicts: number; secretMounts: number } {
+  dependency: DependencyDiscovery,
+): { service: Omit<InventoryService, 'revision'>; changed: boolean; manual: number; conflicts: number; secretMounts: number; observedDependencyIds: string[] } {
   const next = structuredClone(existing)
   let changed = false
   let manual = 0
@@ -527,10 +553,40 @@ function reconcile(
     changed = true
   }
 
+  // Exposure is only corrected when it is still unknown or still holds the value
+  // this sync wrote last time. A human classification is preserved.
+  if (next.exposure !== candidate.exposure) {
+    const prior = previous?.exposure
+    if (next.exposure === 'unknown' || (prior !== undefined && next.exposure === prior)) {
+      next.exposure = candidate.exposure
+      changed = true
+    } else if (candidate.exposure !== 'unknown') {
+      manual += 1
+    }
+  }
+
+  // Dependencies are merged, never replaced wholesale: edges not written by a
+  // previous sync are treated as manual and preserved. "unknown" keeps the last
+  // observed set; "none" is only asserted from verified compose metadata.
+  const previousDependencyIds = previous?.dependencyIds ?? []
+  const manualDependencyIds = next.dependencyIds.filter((id) => !previousDependencyIds.includes(id))
+  const observedDependencyIds = (dependency.state === 'explicit'
+    ? dependency.targetIds
+    : dependency.state === 'none'
+      ? []
+      : previousDependencyIds
+  ).filter((id) => id !== next.id && !manualDependencyIds.includes(id))
+  const mergedDependencyIds = [...manualDependencyIds, ...observedDependencyIds]
+  if (mergedDependencyIds.join('\0') !== next.dependencyIds.join('\0')) {
+    next.dependencyIds = mergedDependencyIds
+    changed = true
+  }
+
   if (changed) next.updatedAt = now
+
   const { revision, ...service } = next
   void revision
-  return { service, changed, manual, conflicts, secretMounts }
+  return { service, changed, manual, conflicts, secretMounts, observedDependencyIds }
 }
 
 /**
@@ -538,11 +594,14 @@ function reconcile(
  * retained only to avoid removing a user-edited child on a later sync; the
  * reconciliation logic never writes them from this snapshot.
  */
-function observedSnapshot(service: { ports: InventoryPort[]; paths: InventoryPath[] }, candidate: PortainerServiceCandidate): ObservedSnapshot {
+function observedSnapshot(service: { ports: InventoryPort[]; paths: InventoryPath[] }, candidate: PortainerServiceCandidate, dependency: DependencyDiscovery, dependencyIds: string[]): ObservedSnapshot {
   return {
     dockerImage: candidate.dockerImage,
     network: candidate.network,
     status: candidate.status,
+    exposure: candidate.exposure,
+    dependencyState: dependency.state,
+    dependencyIds,
     ports: service.ports.filter((port) => candidate.ports.some((observed) => samePort(port, observed))),
     paths: service.paths.filter((item) => !isSensitiveHostPath(item.hostPath) && candidate.paths.some((observed) => observed.hostPath === item.hostPath && observed.containerPath === item.containerPath)),
   }
@@ -552,6 +611,7 @@ function classifyObservation(container: DockerContainer | undefined, lastSeenAt:
   if (!container) {
     return { source: 'sync', containerPresent: false, ports: 'unknown', mounts: 'unknown', network: 'unknown' }
   }
+  const running = ['running', 'restarting'].includes(container.state.trim().toLowerCase())
   const bind = container.mounts.filter((mount) => mount.type === 'bind' && !isSensitiveHostPath(mount.source) && !DOCKER_SOCKET.test(mount.source)).length
   const named = container.mounts.filter((mount) => mount.type === 'volume').length
   const secret = container.mounts.filter((mount) => isSensitiveHostPath(mount.source) || DOCKER_SOCKET.test(mount.source)).length
@@ -559,11 +619,35 @@ function classifyObservation(container: DockerContainer | undefined, lastSeenAt:
   return {
     source: 'sync',
     containerPresent: true,
-    ports: container.ports.length ? 'observed' : container.networks.includes('host') ? 'unknown' : 'none',
+    // Docker reports no port mappings for a stopped container. That is missing
+    // evidence, not proof that it has no ports.
+    ports: !running ? 'unknown' : container.ports.length ? 'observed' : container.networks.includes('host') ? 'unknown' : 'none',
     mounts: bind ? 'bind' : named ? 'named-volume' : secret && !other ? 'secret-only' : container.mounts.length === 0 ? 'none' : 'unknown',
     network: container.networks.includes('host') ? 'host' : container.networks.length ? 'observed' : 'none',
     lastSeenAt,
   }
+}
+
+function resolveDependencies(
+  compose: DockerComposeMetadata | undefined,
+  targets: Map<string, string[]>,
+  inventory: ReturnType<SqliteInventoryRepository['inventorySnapshot']>,
+  hostId: string,
+): DependencyDiscovery {
+  // Without compose metadata the dependency state is unknown, never "none".
+  if (!compose) return { state: 'unknown', targetIds: [] }
+  // Compose records the complete set, so an absent depends_on label is a verified none.
+  if (!compose.dependsOnDeclared) return { state: 'none', targetIds: [] }
+  if (compose.dependsOn.length === 0) return { state: 'unknown', targetIds: [] }
+  const ids: string[] = []
+  for (const name of compose.dependsOn) {
+    const identities = targets.get(`${compose.project}\0${name}`) ?? []
+    if (identities.length !== 1) return { state: 'unknown', targetIds: [] }
+    const matches = inventory.services.filter((service) => service.hostId === hostId && service.containerName.trim().toLowerCase() === identities[0])
+    if (matches.length !== 1) return { state: 'unknown', targetIds: [] }
+    if (!ids.includes(matches[0].id)) ids.push(matches[0].id)
+  }
+  return { state: 'explicit', targetIds: ids }
 }
 
 function createService(candidate: PortainerServiceCandidate, hostId: string, now: string): NewInventoryService {
