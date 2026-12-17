@@ -416,10 +416,6 @@ function App({ repository, backupClient, mode = 'production', DiscoveryPanel, th
             <span>Stopped</span>
           </div>
           <div>
-            <strong>{services.filter((service) => service.status === 'paused').length}</strong>
-            <span>Stopped</span>
-          </div>
-          <div>
             <strong>{services.filter((service) => missingServiceFields(service).length).length}</strong>
             <span>Incomplete</span>
           </div>

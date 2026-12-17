@@ -30,7 +30,12 @@ export type DockerInfo = { name: string; operatingSystem: string; osType: string
 export type DockerVersion = { version: string; apiVersion: string }
 export type DockerPort = { privatePort: number; publicPort?: number; type: string; ip: string }
 export type DockerMount = { type: string; source: string; destination: string; readWrite: boolean }
-export type DockerComposeMetadata = { project: string; service: string; dependsOn: string[]; dependsOnDeclared: boolean }
+export type DockerComposeMetadata = {
+  project: string
+  service: string
+  dependsOn: string[]
+  dependsOnState: 'absent' | 'empty' | 'parsed' | 'invalid'
+}
 export type DockerContainer = {
   id: string
   names: string[]
@@ -392,11 +397,39 @@ function projectCompose(value: unknown): DockerComposeMetadata | undefined {
   const project = read('com.docker.compose.project').slice(0, 255)
   const service = read('com.docker.compose.service').slice(0, 255)
   if (!project || !service) return undefined
-  const raw = read('com.docker.compose.depends_on').slice(0, 4096)
-  const dependsOn = [...new Set(raw.split(',')
-    .map((entry) => entry.split(':')[0].trim())
-    .filter((name) => /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/.test(name)))]
-  return { project, service, dependsOn, dependsOnDeclared: raw.length > 0 }
+  const rawLabel = labels['com.docker.compose.depends_on']
+  const raw = typeof rawLabel === 'string' ? rawLabel.trim() : undefined
+  // Only a complete, well-formed label is trusted. Absence is unknown (older
+  // Compose versions do not emit the label), and truncation is never accepted as
+  // a partial dependency list.
+  let dependsOnState: DockerComposeMetadata['dependsOnState'] = 'absent'
+  let dependsOn: string[] = []
+  if (raw !== undefined) {
+    if (raw.length === 0) {
+      dependsOnState = 'empty'
+    } else if (raw.length > 4096) {
+      dependsOnState = 'invalid'
+    } else {
+      const names: string[] = []
+      const valid = raw.split(',').every((entry) => {
+        const parts = entry.split(':')
+        if (parts.length < 1 || parts.length > 3) return false
+        const name = parts[0].trim()
+        if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/.test(name)) return false
+        if (parts.length >= 2 && !/^[A-Za-z0-9_-]+$/.test(parts[1].trim())) return false
+        if (parts.length === 3 && !['true', 'false'].includes(parts[2].trim())) return false
+        names.push(name)
+        return true
+      })
+      if (valid) {
+        dependsOnState = 'parsed'
+        dependsOn = [...new Set(names)]
+      } else {
+        dependsOnState = 'invalid'
+      }
+    }
+  }
+  return { project, service, dependsOn, dependsOnState }
 }
 function projectPort(value: unknown): DockerPort {
   const port = object(value)
@@ -448,7 +481,11 @@ function mapContainer(environmentId: number, hostId: string, container: DockerCo
     id: randomUUID(), name, containerName: name, dockerImage: container.image, description: '', applicationUrl: '',
     status: ['running', 'restarting'].includes(container.state.toLowerCase()) ? 'active' : 'paused', hostId,
     internalUrl: '', ports, paths, network: networkOptions.length === 1 ? networkOptions[0] : '',
-    exposure: classifyContainerExposure(container), dependencyIds: [], notes: '',
+    // Docker's container list proves bindings, not reachability: a loopback bind
+    // can still be routed or tunnelled, and a named network does not prove an
+    // internal-only topology (direct routing, macvlan/ipvlan, routed NAT are
+    // counterexamples). Exposure therefore stays a human/tunnel classification.
+    exposure: 'unknown', dependencyIds: [], notes: '',
     createdAt: timestamp, updatedAt: timestamp, warnings, conflicts, alreadyBound,
   }
   if (alreadyBound) conflicts.push({ code: 'ALREADY_BOUND', message: 'This container was imported previously and is skipped by default.', blocking: true })
@@ -502,27 +539,6 @@ export function inferBindMountPurpose(containerPath: string): string {
   return ''
 }
 
-/**
- * Exposure is a claim about reachability, so it is only set when the container
- * data proves it. A published port on 0.0.0.0 or a LAN address proves neither
- * LAN-only reachability nor the absence of public exposure, so it stays unknown.
- */
-export function classifyContainerExposure(container: Pick<DockerContainer, 'ports' | 'networks' | 'state'>): InventoryService['exposure'] {
-  const running = ['running', 'restarting'].includes(container.state.trim().toLowerCase())
-  // Docker does not report a stopped container's port mappings, so nothing can be
-  // concluded about its exposure while it is stopped.
-  if (!running) return 'unknown'
-  const published = container.ports.filter((port) => port.publicPort !== undefined)
-  if (published.length > 0) {
-    // Loopback-only publishing is verified as not externally reachable. A binding on
-    // 0.0.0.0 or a LAN address proves neither LAN-only reachability nor public exposure.
-    return published.every((port) => ['127.0.0.1', '::1'].includes(port.ip)) ? 'local' : 'unknown'
-  }
-  // No host binding at all: reachable only from Docker networks. Host networking has no
-  // such boundary, so its reach cannot be classified from this data.
-  if (container.networks.includes('host')) return 'unknown'
-  return container.networks.length > 0 ? 'local' : 'unknown'
-}
 function parseLiteralIp(value: string) { if (!value) return ''; try { const parsed = new URL(value.includes('://') ? value : `https://${value}`); const host = parsed.hostname.replace(/^\[|\]$/g, ''); return isIP(host) ? host : '' } catch { return '' } }
 function opaqueToken() { return randomBytes(32).toString('base64url') }
 function object(value: unknown): Record<string, unknown> { if (!value || typeof value !== 'object' || Array.isArray(value)) invalid(); return value as Record<string, unknown> }

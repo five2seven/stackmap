@@ -138,8 +138,21 @@ describe('PortainerSyncService', () => {
   it('links only explicit Compose dependencies and keeps unknown distinct from none', async () => {
     const { repository } = fixture()
     const synced = service(repository, client(async () => [
-      container({ id: 'db', names: ['/stack-db-1'], compose: { project: 'stack', service: 'db', dependsOn: [], dependsOnDeclared: false } }),
-      container({ id: 'web', names: ['/stack-web-1'], compose: { project: 'stack', service: 'web', dependsOn: ['db'], dependsOnDeclared: true } }),
+      container({
+        id: 'db',
+        names: ['/stack-db-1'],
+        compose: { project: 'stack', service: 'db', dependsOn: [], dependsOnState: 'absent' },
+      }),
+      container({
+        id: 'web',
+        names: ['/stack-web-1'],
+        compose: { project: 'stack', service: 'web', dependsOn: ['db'], dependsOnState: 'parsed' },
+      }),
+      container({
+        id: 'empty',
+        names: ['/stack-empty-1'],
+        compose: { project: 'stack', service: 'empty', dependsOn: [], dependsOnState: 'empty' },
+      }),
       container({ id: 'orphan', names: ['/orphan'] }),
     ]))
 
@@ -148,43 +161,170 @@ describe('PortainerSyncService', () => {
     const web = services.find((item) => item.containerName === 'stack-web-1')!
     const db = services.find((item) => item.containerName === 'stack-db-1')!
     expect(web.dependencyIds).toEqual([db.id])
-    expect(status.summary).toMatchObject({ dependencyLinks: 1, dependencyNone: 1, dependencyUnknown: 1 })
+    expect(status.summary).toMatchObject({ dependencyLinks: 1, dependencyNone: 1, dependencyUnknown: 2 })
     const records = repository.portainerSyncRecords(origin)
     expect(JSON.parse(records.find((item) => item.identity === 'stack-web-1')!.observed)).toMatchObject({ dependencyState: 'explicit' })
-    expect(JSON.parse(records.find((item) => item.identity === 'stack-db-1')!.observed)).toMatchObject({ dependencyState: 'none' })
+    expect(JSON.parse(records.find((item) => item.identity === 'stack-db-1')!.observed)).toMatchObject({ dependencyState: 'unknown' })
+    expect(JSON.parse(records.find((item) => item.identity === 'stack-empty-1')!.observed)).toMatchObject({ dependencyState: 'none' })
     expect(JSON.parse(records.find((item) => item.identity === 'orphan')!.observed)).toMatchObject({ dependencyState: 'unknown' })
     synced.stop()
   })
 
-  it('does not treat a stopped container as having no ports', async () => {
+  it('does not persist malformed or unresolved dependencies as partial edges', async () => {
     const { repository } = fixture()
-    const synced = service(repository, client(async () => [container({ state: 'exited', ports: [] })]))
+    const synced = service(repository, client(async () => [
+      container({
+        id: 'malformed',
+        names: ['/malformed'],
+        compose: { project: 'stack', service: 'malformed', dependsOn: [], dependsOnState: 'invalid' },
+      }),
+      container({
+        id: 'unresolved',
+        names: ['/unresolved'],
+        compose: { project: 'stack', service: 'unresolved', dependsOn: ['ghost'], dependsOnState: 'parsed' },
+      }),
+    ]))
+
     const status = await synced.syncNow()
-    expect(repository.listServices()[0]).toMatchObject({
-      status: 'paused',
-      exposure: 'unknown',
-      observation: { containerPresent: true, ports: 'unknown' },
-    })
-    expect(status.summary.stoppedContainers).toBe(1)
+    expect(repository.listServices().every((item) => item.dependencyIds.length === 0)).toBe(true)
+    expect(status.summary).toMatchObject({ dependencyLinks: 0, dependencyUnknown: 2 })
     synced.stop()
   })
 
-  it('fills exposure from verified evidence, corrects its own value, and preserves a manual one', async () => {
+  it('keeps manual edges and does not resurrect a removed observed edge while unknown', async () => {
     const { repository } = fixture()
-    let current = [container({ ports: [{ privatePort: 80, publicPort: 8080, type: 'tcp', ip: '127.0.0.1' }] })]
+    let current = [
+      container({
+        id: 'db',
+        names: ['/db'],
+        compose: { project: 'stack', service: 'db', dependsOn: [], dependsOnState: 'absent' },
+      }),
+      container({
+        id: 'web',
+        names: ['/web'],
+        compose: { project: 'stack', service: 'web', dependsOn: ['db'], dependsOnState: 'parsed' },
+      }),
+    ]
     const synced = service(repository, client(async () => current))
     await synced.syncNow()
-    expect(repository.listServices()[0].exposure).toBe('local')
+    const db = repository.listServices().find((item) => item.containerName === 'db')!
+    const web = repository.listServices().find((item) => item.containerName === 'web')!
+    expect(web.dependencyIds).toEqual([db.id])
 
-    current = [container({ ports: [{ privatePort: 80, publicPort: 8080, type: 'tcp', ip: '0.0.0.0' }] })]
+    // The user removes the automatically discovered edge.
+    const { revision, ...record } = web
+    repository.updateService({ ...record, dependencyIds: [] }, revision)
+    // The source becomes unknown (label absent): the removed edge must not return.
+    current = [
+      container({
+        id: 'db',
+        names: ['/db'],
+        compose: { project: 'stack', service: 'db', dependsOn: [], dependsOnState: 'absent' },
+      }),
+      container({
+        id: 'web',
+        names: ['/web'],
+        compose: { project: 'stack', service: 'web', dependsOn: [], dependsOnState: 'absent' },
+      }),
+    ]
+    await synced.syncNow()
+    expect(repository.listServices().find((item) => item.containerName === 'web')!.dependencyIds).toEqual([])
+
+    // A manual edge survives a verified "none" from the source.
+    const other = repository.createService(manualService({
+      id: 'manual-other',
+      name: 'Manual other',
+      containerName: 'manual-other',
+    }))
+    const owner = repository.listServices().find((item) => item.containerName === 'web')!
+    const { revision: ownerRevision, ...ownerRecord } = owner
+    repository.updateService({ ...ownerRecord, dependencyIds: [other.id] }, ownerRevision)
+    current = [
+      container({
+        id: 'web',
+        names: ['/web'],
+        compose: { project: 'stack', service: 'web', dependsOn: [], dependsOnState: 'empty' },
+      }),
+    ]
+    await synced.syncNow()
+    expect(repository.listServices().find((item) => item.containerName === 'web')!.dependencyIds).toEqual([other.id])
+    synced.stop()
+  })
+
+  it('retains owned port rows and their fingerprint while a container is stopped', async () => {
+    const { repository } = fixture()
+    const published = { privatePort: 80, publicPort: 8080, type: 'tcp', ip: '0.0.0.0' }
+    let current = [container({ ports: [published] })]
+    const synced = service(repository, client(async () => current))
+    await synced.syncNow()
+    const original = repository.listServices()[0]
+    expect(original.ports).toHaveLength(1)
+
+    current = [container({ state: 'exited', ports: [] })]
+    await synced.syncNow()
+    const stopped = repository.listServices()[0]
+    expect(stopped.ports).toEqual(original.ports)
+    expect(stopped.observation).toMatchObject({ containerPresent: true, ports: 'unknown' })
+    expect(JSON.parse(repository.portainerSyncRecords(origin)[0].observed).ports).toHaveLength(1)
+
+    current = [container({ ports: [published] })]
+    await synced.syncNow()
+    expect(repository.listServices()[0].ports).toHaveLength(1)
+    synced.stop()
+  })
+
+  it('never writes exposure from container metadata and preserves a manual value', async () => {
+    const { repository } = fixture()
+    const current = [container({ ports: [{ privatePort: 80, publicPort: 8080, type: 'tcp', ip: '127.0.0.1' }] })]
+    const synced = service(repository, client(async () => current))
     await synced.syncNow()
     expect(repository.listServices()[0].exposure).toBe('unknown')
+    expect(JSON.parse(repository.portainerSyncRecords(origin)[0].observed)).not.toHaveProperty('exposure')
 
     const observed = repository.listServices()[0]
     const { revision, ...record } = observed
-    repository.updateService({ ...record, exposure: 'public' }, revision)
+    repository.updateService({ ...record, exposure: 'local' }, revision)
     await synced.syncNow()
-    expect(repository.listServices()[0].exposure).toBe('public')
+    expect(repository.listServices()[0].exposure).toBe('local')
+    synced.stop()
+  })
+
+  it('resolves Compose dependencies only within the same environment', async () => {
+    const { repository } = fixture()
+    const environments = [
+      { id: 1, name: 'OMV', containerEngine: 'docker', publicUrl: origin },
+      { id: 2, name: 'OMV', containerEngine: 'docker', publicUrl: origin },
+    ]
+    let call = 0
+    const synced = service(repository, client(async () => {
+      call += 1
+      const suffix = call === 1 ? 'one' : 'two'
+      return [
+        container({
+          id: `db-${suffix}`,
+          names: [`/db-${suffix}`],
+          compose: { project: 'stack', service: 'db', dependsOn: [], dependsOnState: 'absent' },
+        }),
+        container({
+          id: `web-${suffix}`,
+          names: [`/web-${suffix}`],
+          compose: { project: 'stack', service: 'web', dependsOn: ['db'], dependsOnState: 'parsed' },
+        }),
+      ]
+    }, environments))
+
+    await synced.syncNow()
+    const services = repository.listServices()
+    const databases = services.filter((item) => item.containerName.startsWith('db-'))
+    const webs = services.filter((item) => item.containerName.startsWith('web-'))
+    expect(databases).toHaveLength(2)
+    expect(webs).toHaveLength(2)
+    for (const web of webs) {
+      expect(web.dependencyIds).toHaveLength(1)
+      const target = databases.find((item) => item.id === web.dependencyIds[0])!
+      expect(target.hostId).toBe(web.hostId)
+    }
+    expect(webs[0].dependencyIds[0]).not.toBe(webs[1].dependencyIds[0])
     synced.stop()
   })
 
