@@ -198,6 +198,20 @@ export class SqliteInventoryRepository {
     }
   }
 
+  /**
+   * Container-to-service identity across every configured source. Container IDs
+   * are engine-global, so a container imported or synced by Portainer resolves
+   * to the same service when the Docker source reconciles it (and vice versa).
+   */
+  containerServiceBindings(): Array<{ containerId: string; serviceId: string }> {
+    const rows = this.connection.prepare(`
+      SELECT container_id, service_id FROM portainer_container_bindings WHERE service_id IS NOT NULL
+      UNION
+      SELECT container_id, service_id FROM portainer_sync_services WHERE service_id IS NOT NULL
+    `).all() as Array<{ container_id: string; service_id: string }>
+    return rows.map((row) => ({ containerId: row.container_id, serviceId: row.service_id }))
+  }
+
   importPortainer(selection: PortainerImportSelection): PortainerImportResult {
     if (!selection.services.length) throw new InventoryValidationError('Select at least one container to import')
     for (const { host } of selection.hosts) validateHost(host)
