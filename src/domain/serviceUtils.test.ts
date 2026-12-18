@@ -171,7 +171,11 @@ describe('service utilities', () => {
     expect(missingServiceFields({ ...base, observation: observation({ mounts: 'bind' }) })).toEqual(['configuration path'])
     expect(missingServiceFields({ ...base, observation: observation({ containerPresent: false, ports: 'unknown', mounts: 'unknown', network: 'unknown' }) }))
       .toEqual(['ports', 'configuration path'])
-    expect(missingServiceFields({ ...base, observation: observation({ ports: 'observed' }) })).toEqual(['ports'])
+    expect(missingServiceFields({ ...base, observation: observation({ ports: 'observed', network: 'observed' }) })).toEqual(['ports'])
+    // A stopped service has no live ports; that is distinct from an incomplete record.
+    expect(missingServiceFields({ ...base, status: 'paused', observation: observation({ ports: 'unknown', mounts: 'bind' }) })).toEqual(['configuration path'])
+    // Host networking has no separate port publishing, so a missing port list is not a gap.
+    expect(missingServiceFields({ ...base, observation: observation({ ports: 'unknown' }) })).toEqual([])
     expect(missingServiceFields({ ...base, status: 'planned', observation: undefined })).toEqual([])
     expect(missingServiceFields({ ...base, status: 'retired', observation: undefined })).toEqual([])
     expect(missingServiceFields({ ...base, exposure: 'reverse-proxy', ports: [], observation: observation() })).toEqual([])

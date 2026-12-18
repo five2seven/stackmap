@@ -175,6 +175,8 @@ describe('Portainer preview API', () => {
     expect(preview.services[0].ports.map(({ hostPort, containerPort, protocol }: { hostPort?: number; containerPort?: number; protocol: string }) => ({ hostPort, containerPort, protocol }))).toEqual(
       unpublishedPorts.map((containerPort) => ({ hostPort: undefined, containerPort, protocol: 'tcp' })),
     )
+    // No reachability is claimed from container metadata: an unpublished binding
+    // on a named network does not prove an internal-only topology.
     expect(preview.services[0].exposure).toBe('unknown')
     expect(preview.services[0].conflicts.filter(({ code }: { code: string }) => code.includes('HOST_PORT'))).toEqual([])
 

@@ -28,7 +28,7 @@ function fixtures() {
       Ports: [{ PrivatePort: 80, PublicPort: 8080, Type: 'tcp', IP: '127.0.0.1' }, { PrivatePort: 53, Type: 'sctp', IP: '' }],
       Mounts: [{ Type: 'bind', Source: '/srv/web', Destination: '/data', RW: false }, { Type: 'volume', Source: '/var/lib/docker/secret', Destination: '/cache', RW: true }],
       NetworkSettings: { Networks: { frontend: {}, backend: {} } },
-      Labels: { password: 'do-not-return' }, Env: ['TOKEN=do-not-return'],
+      Labels: { password: 'do-not-return', 'com.docker.compose.project': 'stack', 'com.docker.compose.service': 'web', 'com.docker.compose.depends_on': 'db:service_started:false' }, Env: ['TOKEN=do-not-return'],
     }],
   }
 }
@@ -64,6 +64,33 @@ describe('Portainer discovery', () => {
       { id: 3, name: 'legacy-docker', containerEngine: 'docker', publicUrl: '' },
     ])
     service.clear()
+  })
+
+  it('distinguishes absent, empty, malformed, truncated and complete Compose dependency labels', async () => {
+    const project = { 'com.docker.compose.project': 'stack', 'com.docker.compose.service': 'web' }
+    const labels = (dependsOn?: string) => ({
+      ...project,
+      ...(dependsOn === undefined ? {} : { 'com.docker.compose.depends_on': dependsOn }),
+      password: 'do-not-return',
+    })
+    const composeFor = async (dependsOn?: string) => {
+      const client = new PortainerClient('https://portainer.example', async () => response([{
+        Id: 'container-1', Names: ['/web'], Image: 'nginx:1', State: 'running', Ports: [], Mounts: [],
+        NetworkSettings: { Networks: { bridge: {} } }, Labels: labels(dependsOn),
+      }]))
+      const [container] = await client.containers(1, 'secret')
+      return container.compose
+    }
+
+    await expect(composeFor()).resolves.toMatchObject({ dependsOnState: 'absent', dependsOn: [] })
+    await expect(composeFor('')).resolves.toMatchObject({ dependsOnState: 'empty', dependsOn: [] })
+    await expect(composeFor('db:service_started:false,redis:service_healthy:true')).resolves.toMatchObject({
+      dependsOnState: 'parsed',
+      dependsOn: ['db', 'redis'],
+    })
+    await expect(composeFor('db::')).resolves.toMatchObject({ dependsOnState: 'invalid', dependsOn: [] })
+    await expect(composeFor('db,')).resolves.toMatchObject({ dependsOnState: 'invalid', dependsOn: [] })
+    await expect(composeFor(`${'a'.repeat(4097)}`)).resolves.toMatchObject({ dependsOnState: 'invalid', dependsOn: [] })
   })
 
   it('accepts documented unpublished port summaries while keeping required fields strict', async () => {
@@ -121,8 +148,11 @@ describe('Portainer discovery', () => {
     expect(requests.every(({ init }) => init.method === 'GET' && (init.headers as Record<string, string>)['X-API-Key'] === 'top-secret-token')).toBe(true)
     expect(JSON.stringify({ connected, preview })).not.toContain('top-secret-token')
     expect(JSON.stringify(preview)).not.toContain('do-not-return')
+    const [projected] = await new PortainerClient('https://portainer.example', fetcher).containers(7, 'top-secret-token')
+    expect(projected.compose).toEqual({ project: 'stack', service: 'web', dependsOn: ['db'], dependsOnState: 'parsed' })
+    expect(JSON.stringify(projected)).not.toContain('password')
     expect(preview.hosts[0]).toMatchObject({ name: 'docker-01', type: 'container-host', ipAddress: '192.0.2.10' })
-    expect(preview.services[0]).toMatchObject({ name: 'web', status: 'active', exposure: 'local', network: '', dependencyIds: [] })
+    expect(preview.services[0]).toMatchObject({ name: 'web', status: 'active', exposure: 'unknown', network: '', dependencyIds: [] })
     expect(preview.services[0].networkOptions).toEqual(['backend', 'frontend'])
     expect(preview.services[0].paths).toHaveLength(1)
     expect(preview.services[0].paths[0]).toMatchObject({ hostPath: '/srv/web', containerPath: '/data', purpose: '' })

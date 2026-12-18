@@ -3,6 +3,7 @@ import type { InventoryPath, InventoryPort, InventoryService, NewInventoryServic
 import {
   isDockerCompatibleEnvironment,
   mapEnvironment,
+  type DockerComposeMetadata,
   type DockerContainer,
   type PortainerEndpoint,
   type PortainerHostCandidate,
@@ -52,9 +53,14 @@ interface ObservedSnapshot {
   dockerImage: string
   network: string
   status: InventoryService['status']
+  dependencyState?: DependencyState
+  dependencyIds?: string[]
   ports: InventoryPort[]
   paths: InventoryPath[]
 }
+
+type DependencyState = 'none' | 'unknown' | 'explicit'
+type DependencyDiscovery = { state: DependencyState; targetIds: string[] }
 
 export interface PortainerSyncOptions {
   now?: () => number
@@ -137,6 +143,9 @@ export class PortainerSyncService {
         nextAttemptAt: plan.nextAttemptAt,
         summary: plan.summary,
       }
+      // Report the just-finished run: running is cleared before finally schedules the
+      // next attempt, so a successful "Sync now" response re-enables the action.
+      this.running = false
       return this.status()
     } catch (error) {
       const failures = this.state.consecutiveFailures + 1
@@ -206,6 +215,10 @@ export class PortainerSyncService {
       namedVolumesSkipped: 0,
       warnings: 0,
       hostConflicts: 0,
+      stoppedContainers: discovered.reduce((total, item) => total + item.containers.filter((container) => !['running', 'restarting'].includes(container.state.toLowerCase())).length, 0),
+      dependencyLinks: 0,
+      dependencyNone: 0,
+      dependencyUnknown: 0,
     }
 
     for (const { environment, containers, mapped } of discovered) {
@@ -214,6 +227,15 @@ export class PortainerSyncService {
       if (!hostId) continue
       reconciledEnvironmentIds.add(environment.id)
       const containersById = new Map(containers.map((container) => [container.id, container]))
+      const composeTargets = new Map<string, string[]>()
+      for (const container of containers) {
+        if (!container.compose) continue
+        const key = `${container.compose.project}\0${container.compose.service}`
+        composeTargets.set(key, [...(composeTargets.get(key) ?? []), container.id])
+      }
+      const boundByContainerId = new Map<string, string>()
+      for (const record of records) if (record.serviceId) boundByContainerId.set(record.containerId, record.serviceId)
+      for (const bound of bindings.containers) if (bound.serviceId) boundByContainerId.set(bound.containerId, bound.serviceId)
       for (const candidate of mapped.services) {
         const identity = normalizeIdentity(candidate.containerName, candidate.containerId)
         seen.add(`${environment.id}\0${identity}`)
@@ -233,10 +255,12 @@ export class PortainerSyncService {
         }
 
         let serviceId: string
+        const dependency = resolveDependencies(raw?.compose, composeTargets, boundByContainerId)
+        const portsObservable = raw !== undefined && ['running', 'restarting'].includes(raw.state.trim().toLowerCase()) && !raw.networks.includes('host')
         if (existing) {
           const previous = record ? parseObserved(record.observed) : undefined
-          const reconciled = reconcile(existing, candidate, previous, now)
-          const observed = JSON.stringify(observedSnapshot(reconciled.service, candidate))
+          const reconciled = reconcile(existing, candidate, previous, now, dependency, portsObservable)
+          const observed = JSON.stringify(observedSnapshot(reconciled.service, candidate, dependency, reconciled.observedDependencyIds, portsObservable, previous?.ports))
           services.push({
             environmentId: environment.id,
             identity,
@@ -253,18 +277,23 @@ export class PortainerSyncService {
           serviceId = existing.id
         } else {
           const created = createService(candidate, hostId, now)
+          created.dependencyIds = dependency.state === 'explicit' ? dependency.targetIds.filter((id) => id !== created.id) : []
           inventory.services.push({ ...created, revision: 1 })
           services.push({
             environmentId: environment.id,
             identity,
             containerId: candidate.containerId,
             create: created,
-            observed: JSON.stringify(observedSnapshot(created, candidate)),
+            observed: JSON.stringify(observedSnapshot(created, candidate, dependency, created.dependencyIds, portsObservable, undefined)),
           })
           summary.createdServices += 1
           summary.secretMountsSkipped += candidate.paths.filter((item) => isSensitiveHostPath(item.hostPath)).length
           serviceId = created.id
         }
+        boundByContainerId.set(candidate.containerId, serviceId)
+        if (dependency.state === 'explicit') summary.dependencyLinks += dependency.targetIds.filter((id) => id !== serviceId).length
+        else if (dependency.state === 'none') summary.dependencyNone += 1
+        else summary.dependencyUnknown += 1
         matchedServiceIds.add(serviceId)
         observations.push({ serviceId, ...classifyObservation(raw, attemptedAt) })
         summary.namedVolumesSkipped += candidate.warnings.filter(({ code }) => code === 'VOLUME_SKIPPED').length
@@ -407,7 +436,9 @@ function reconcile(
   candidate: PortainerServiceCandidate,
   previous: ObservedSnapshot | undefined,
   now: string,
-): { service: Omit<InventoryService, 'revision'>; changed: boolean; manual: number; conflicts: number; secretMounts: number } {
+  dependency: DependencyDiscovery,
+  portsObservable: boolean,
+): { service: Omit<InventoryService, 'revision'>; changed: boolean; manual: number; conflicts: number; secretMounts: number; observedDependencyIds: string[] } {
   const next = structuredClone(existing)
   let changed = false
   let manual = 0
@@ -427,54 +458,59 @@ function reconcile(
   scalar('network')
   if (candidate.status !== 'retired') scalar('status')
 
-  const oldPorts = previous?.ports ?? []
-  const oldPortsById = new Map(oldPorts.map((port) => [port.id, port]))
-  const currentPortsById = new Map(next.ports.map((port) => [port.id, port]))
-  const matchedOldPorts = new Set<string>()
-  const matchedCurrentPorts = new Set<string>()
-  for (const observed of candidate.ports) {
-    const exact = next.ports.find((port) => !matchedCurrentPorts.has(port.id) && samePort(port, observed))
-    if (exact) {
-      matchedCurrentPorts.add(exact.id)
-      if (oldPortsById.has(exact.id)) matchedOldPorts.add(exact.id)
-      continue
+  // A stopped or host-networked container does not report a complete port list.
+  // Keep the last known owned rows and their fingerprint; absence is not removal.
+  if (portsObservable) {
+    const oldPorts = previous?.ports ?? []
+    const oldPortsById = new Map(oldPorts.map((port) => [port.id, port]))
+    const currentPortsById = new Map(next.ports.map((port) => [port.id, port]))
+    const matchedOldPorts = new Set<string>()
+    const matchedCurrentPorts = new Set<string>()
+    for (const observed of candidate.ports) {
+      const exact = next.ports.find((port) => !matchedCurrentPorts.has(port.id) && samePort(port, observed))
+      if (exact) {
+        matchedCurrentPorts.add(exact.id)
+        if (oldPortsById.has(exact.id)) matchedOldPorts.add(exact.id)
+        continue
+      }
+      const old = oldPorts.find((port) => !matchedOldPorts.has(port.id) && samePortIdentity(port, observed))
+      if (old) {
+        const current = currentPortsById.get(old.id)
+        if (current && samePort(current, old)) {
+          current.hostPort = observed.hostPort
+          current.containerPort = observed.containerPort
+          current.protocol = observed.protocol
+          matchedOldPorts.add(old.id)
+          matchedCurrentPorts.add(current.id)
+          changed = true
+          continue
+        }
+        if (current) {
+          manual += 1
+          matchedOldPorts.add(old.id)
+          matchedCurrentPorts.add(current.id)
+          continue
+        }
+      }
+      const staleOwned = (port: InventoryPort) => {
+        const oldPort = oldPortsById.get(port.id)
+        return Boolean(oldPort && !matchedOldPorts.has(oldPort.id) && samePort(port, oldPort))
+      }
+      const conflict = next.ports.some((port) => !staleOwned(port) && (
+        (observed.hostPort !== undefined && port.hostPort === observed.hostPort) ||
+        (port.containerPort === observed.containerPort && port.protocol === observed.protocol)))
+      if (conflict) { conflicts += 1; continue }
+      next.ports.push({ ...observed, id: randomUUID() })
+      changed = true
     }
-    const old = oldPorts.find((port) => !matchedOldPorts.has(port.id) && samePortIdentity(port, observed))
-    if (old) {
+    for (const old of oldPorts) {
+      if (matchedOldPorts.has(old.id)) continue
       const current = currentPortsById.get(old.id)
-      if (current && samePort(current, old)) {
-        current.hostPort = observed.hostPort
-        current.containerPort = observed.containerPort
-        current.protocol = observed.protocol
-        matchedOldPorts.add(old.id)
-        matchedCurrentPorts.add(current.id)
-        changed = true
-        continue
-      }
-      if (current) {
-        manual += 1
-        matchedOldPorts.add(old.id)
-        matchedCurrentPorts.add(current.id)
-        continue
-      }
+      if (!current || !portRemovalSafe(current, old)) { if (current) manual += 1; continue }
+      next.ports = next.ports.filter((port) => port.id !== old.id)
+      changed = true
     }
-    const staleOwned = (port: InventoryPort) => {
-      const oldPort = oldPortsById.get(port.id)
-      return Boolean(oldPort && !matchedOldPorts.has(oldPort.id) && samePort(port, oldPort))
-    }
-    const conflict = next.ports.some((port) => !staleOwned(port) && (
-      (observed.hostPort !== undefined && port.hostPort === observed.hostPort) ||
-      (port.containerPort === observed.containerPort && port.protocol === observed.protocol)))
-    if (conflict) { conflicts += 1; continue }
-    next.ports.push({ ...observed, id: randomUUID() })
-    changed = true
-  }
-  for (const old of oldPorts) {
-    if (matchedOldPorts.has(old.id)) continue
-    const current = currentPortsById.get(old.id)
-    if (!current || !portRemovalSafe(current, old)) { if (current) manual += 1; continue }
-    next.ports = next.ports.filter((port) => port.id !== old.id)
-    changed = true
+
   }
 
   const oldPaths = previous?.paths ?? []
@@ -527,10 +563,33 @@ function reconcile(
     changed = true
   }
 
+  // Exposure is a reachability claim owned by a human or a verified tunnel
+  // source. Docker container metadata cannot prove it, so sync never writes it.
+
+  // Dependencies are merged, never replaced wholesale: edges not written by a
+  // previous sync are treated as manual and preserved. "unknown" keeps the last
+  // observed set; "none" is only asserted from verified compose metadata.
+  const previousDependencyIds = previous?.dependencyIds ?? []
+  const manualDependencyIds = next.dependencyIds.filter((id) => !previousDependencyIds.includes(id))
+  const observedDependencyIds = (dependency.state === 'explicit'
+    ? dependency.targetIds
+    : dependency.state === 'none'
+      ? []
+      // Unknown: keep ownership only for edges still present. A previously
+      // observed edge the user removed is not resurrected.
+      : previousDependencyIds.filter((id) => next.dependencyIds.includes(id))
+  ).filter((id) => id !== next.id && !manualDependencyIds.includes(id))
+  const mergedDependencyIds = [...manualDependencyIds, ...observedDependencyIds]
+  if (mergedDependencyIds.join('\0') !== next.dependencyIds.join('\0')) {
+    next.dependencyIds = mergedDependencyIds
+    changed = true
+  }
+
   if (changed) next.updatedAt = now
+
   const { revision, ...service } = next
   void revision
-  return { service, changed, manual, conflicts, secretMounts }
+  return { service, changed, manual, conflicts, secretMounts, observedDependencyIds }
 }
 
 /**
@@ -538,12 +597,25 @@ function reconcile(
  * retained only to avoid removing a user-edited child on a later sync; the
  * reconciliation logic never writes them from this snapshot.
  */
-function observedSnapshot(service: { ports: InventoryPort[]; paths: InventoryPath[] }, candidate: PortainerServiceCandidate): ObservedSnapshot {
+function observedSnapshot(
+  service: { ports: InventoryPort[]; paths: InventoryPath[] },
+  candidate: PortainerServiceCandidate,
+  dependency: DependencyDiscovery,
+  dependencyIds: string[],
+  portsObservable: boolean,
+  retainedPorts: InventoryPort[] | undefined,
+): ObservedSnapshot {
   return {
     dockerImage: candidate.dockerImage,
     network: candidate.network,
     status: candidate.status,
-    ports: service.ports.filter((port) => candidate.ports.some((observed) => samePort(port, observed))),
+    dependencyState: dependency.state,
+    dependencyIds,
+    // When ports cannot be observed (stopped or host networking), keep the last
+    // known fingerprint instead of recording an empty one as if it were verified.
+    ports: portsObservable
+      ? service.ports.filter((port) => candidate.ports.some((observed) => samePort(port, observed)))
+      : retainedPorts ?? [],
     paths: service.paths.filter((item) => !isSensitiveHostPath(item.hostPath) && candidate.paths.some((observed) => observed.hostPath === item.hostPath && observed.containerPath === item.containerPath)),
   }
 }
@@ -552,6 +624,7 @@ function classifyObservation(container: DockerContainer | undefined, lastSeenAt:
   if (!container) {
     return { source: 'sync', containerPresent: false, ports: 'unknown', mounts: 'unknown', network: 'unknown' }
   }
+  const running = ['running', 'restarting'].includes(container.state.trim().toLowerCase())
   const bind = container.mounts.filter((mount) => mount.type === 'bind' && !isSensitiveHostPath(mount.source) && !DOCKER_SOCKET.test(mount.source)).length
   const named = container.mounts.filter((mount) => mount.type === 'volume').length
   const secret = container.mounts.filter((mount) => isSensitiveHostPath(mount.source) || DOCKER_SOCKET.test(mount.source)).length
@@ -559,11 +632,39 @@ function classifyObservation(container: DockerContainer | undefined, lastSeenAt:
   return {
     source: 'sync',
     containerPresent: true,
-    ports: container.ports.length ? 'observed' : container.networks.includes('host') ? 'unknown' : 'none',
+    // Docker reports no port mappings for a stopped container. That is missing
+    // evidence, not proof that it has no ports.
+    ports: !running ? 'unknown' : container.ports.length ? 'observed' : container.networks.includes('host') ? 'unknown' : 'none',
     mounts: bind ? 'bind' : named ? 'named-volume' : secret && !other ? 'secret-only' : container.mounts.length === 0 ? 'none' : 'unknown',
     network: container.networks.includes('host') ? 'host' : container.networks.length ? 'observed' : 'none',
     lastSeenAt,
   }
+}
+
+/**
+ * Explicit Compose dependencies are the only automatically trusted source.
+ * Absence of the label is unknown (older Compose versions omit it), malformed or
+ * truncated labels are unknown, and an explicit empty label is the only
+ * verified none. Targets must resolve through current container bindings, never
+ * through a name guess.
+ */
+function resolveDependencies(
+  compose: DockerComposeMetadata | undefined,
+  targets: Map<string, string[]>,
+  boundByContainerId: Map<string, string>,
+): DependencyDiscovery {
+  if (!compose) return { state: 'unknown', targetIds: [] }
+  if (compose.dependsOnState === 'absent' || compose.dependsOnState === 'invalid') return { state: 'unknown', targetIds: [] }
+  if (compose.dependsOnState === 'empty') return { state: 'none', targetIds: [] }
+  const ids: string[] = []
+  for (const name of compose.dependsOn) {
+    const containerIds = targets.get(`${compose.project}\0${name}`) ?? []
+    if (containerIds.length !== 1) return { state: 'unknown', targetIds: [] }
+    const serviceId = boundByContainerId.get(containerIds[0])
+    if (!serviceId) return { state: 'unknown', targetIds: [] }
+    if (!ids.includes(serviceId)) ids.push(serviceId)
+  }
+  return { state: 'explicit', targetIds: ids }
 }
 
 function createService(candidate: PortainerServiceCandidate, hostId: string, now: string): NewInventoryService {

@@ -97,6 +97,8 @@ describe('StackMap service workflows', () => {
     expect(await screen.findByRole('heading', { level: 3, name: 'Jellyfin' })).toBeInTheDocument()
     expect(repository.data.services[0].name).toBe('Jellyfin')
     expect(screen.getAllByText('Incomplete')).toHaveLength(2)
+    expect(screen.getAllByText('Unclassified')).toHaveLength(1)
+    expect(screen.getAllByText('Stopped')).toHaveLength(1)
   })
 
   it('creates services, hosts, paths, and port rows without crypto.randomUUID', async () => {

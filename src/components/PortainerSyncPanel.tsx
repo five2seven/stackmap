@@ -9,6 +9,9 @@ const SUMMARY_LABELS: Array<[keyof PortainerSyncStatus['summary'], string]> = [
   ['conflicts', 'conflicts'],
   ['secretMountsSkipped', 'secret mounts skipped'],
   ['namedVolumesSkipped', 'named volumes skipped'],
+  ['dependencyLinks', 'dependency links'],
+  ['dependencyUnknown', 'dependencies unknown'],
+  ['stoppedContainers', 'stopped containers'],
 ]
 
 function formatInterval(milliseconds: number): string {

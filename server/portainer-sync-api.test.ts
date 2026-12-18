@@ -60,6 +60,7 @@ describe('Portainer reconciliation API', () => {
 
     const synced = await instance.inject({ method: 'POST', url: '/api/v1/portainer/sync', payload: {} })
     expect(synced.statusCode).toBe(200)
+    expect(synced.json().data.running).toBe(false)
     expect(synced.json().data.summary).toMatchObject({ createdHosts: 1, createdServices: 1 })
     expect(synced.body).not.toContain(token)
     expect((await instance.inject('/api/v1/services')).json().data).toHaveLength(1)
