@@ -178,15 +178,54 @@ describe('Cloudflare route snapshot planning', () => {
     expect(plan.snapshot.provenance).toContain('no live Cloudflare API call')
   })
 
-  it('does not choose an application URL when several tunnel hostnames share one service', () => {
+  it('groups several tunnel hostnames for one service into one update without choosing a URL', () => {
     const plan = planCloudflareSnapshot(parseCloudflareSnapshot(snapshot([
       { hostname: 'one.example.test', originHost: '192.0.2.10', originPort: 8080 },
       { hostname: 'two.example.test', originHost: '192.0.2.10', originPort: 8080 },
     ])), inventory([service()]), now)
     expect(plan.records).toHaveLength(2)
     expect(plan.records.every((record) => record.after.applicationUrl === '')).toBe(true)
-    expect(plan.records.every((record) => record.changes.length === 1 && record.changes[0] === 'exposure')).toBe(true)
-    expect(plan.summary.urlConflicts).toBe(2)
+    expect(plan.updates).toHaveLength(1)
+    expect(plan.updates[0]).toMatchObject({
+      serviceId: 'service-one',
+      changes: ['exposure'],
+      routes: ['one.example.test', 'two.example.test'],
+    })
+    expect(plan.records[0].changes).toEqual(['exposure'])
+    expect(plan.records[1].changes).toEqual([])
+    expect(plan.summary).toMatchObject({ updates: 1, urlConflicts: 2 })
+  })
+
+  it('treats conflicting duplicate Access evidence conservatively and order-independently', () => {
+    const route = (accessConfigured?: boolean) => ({ hostname: 'app.example.test', originHost: '192.0.2.10', originPort: 8080, accessConfigured })
+    const access = (routes: unknown[]) => planCloudflareSnapshot(parseCloudflareSnapshot(snapshot(routes)), inventory([service()]), now).records[0].access.configured
+    expect(access([route(true), route(false)])).toBe('unknown')
+    expect(access([route(false), route(true)])).toBe('unknown')
+    expect(access([route(true), route(undefined)])).toBe('unknown')
+    expect(access([route(undefined), route(true)])).toBe('unknown')
+    expect(access([route(true), route(true)])).toBe('configured')
+    expect(access([route(false), route(false)])).toBe('not-configured')
+  })
+
+  it('marks a hostname with several origins ambiguous instead of assigning a URL', () => {
+    const plan = planCloudflareSnapshot(parseCloudflareSnapshot(snapshot([
+      { hostname: 'shared.example.test', originHost: '192.0.2.10', originPort: 8080 },
+      { hostname: 'shared.example.test', originHost: '192.0.2.10', originPort: 9090 },
+    ])), inventory([
+      service(),
+      service({ id: 'service-two', name: 'Second app', containerName: 'second-app', ports: [{ id: 'port-two', hostPort: 9090, containerPort: 90, protocol: 'tcp', description: '' }] }),
+    ]), now)
+    expect(plan.records).toEqual([])
+    expect(plan.ambiguous).toHaveLength(2)
+    expect(plan.ambiguous.every((item) => item.reason.includes('more than one origin'))).toBe(true)
+    expect(plan.updates).toEqual([])
+  })
+
+  it('requires an explicit timezone in capturedAt', () => {
+    for (const value of ['2026-12-17T00:00:00', '2026-12-17', '2026-12-17 00:00:00Z']) {
+      expect(() => parseCloudflareSnapshot({ ...snapshot([]), capturedAt: value })).toThrow(CloudflareSnapshotValidationError)
+    }
+    expect(parseCloudflareSnapshot({ ...snapshot([]), capturedAt: '2026-12-17T00:00:00+01:00' }).capturedAt).toBe('2026-12-16T23:00:00.000Z')
   })
 
   it('deduplicates identical routes and reports a stale plan as stale', () => {
@@ -201,12 +240,14 @@ describe('Cloudflare route snapshot planning', () => {
 })
 
 describe('Cloudflare preview store', () => {
-  it('rejects apply for a stale snapshot and for a mismatched inventory revision', () => {
-    const store = new CloudflarePreviewStore({ now: () => now, maxAgeMs: 1000 })
+  it('rechecks freshness at apply, not only at preview', () => {
+    let current = now
+    const store = new CloudflarePreviewStore({ now: () => current, maxAgeMs: 60 * 60 * 1000, ttlMs: 24 * 60 * 60 * 1000 })
     const preview = store.preview(snapshot([
       { hostname: 'app.example.test', originHost: '192.0.2.10', originPort: 8080 },
     ]), inventory([service()]))
-    expect(preview.snapshot.freshness.state).toBe('stale')
+    expect(preview.snapshot.freshness.state).toBe('fresh')
+    current = now + 2 * 60 * 60 * 1000
     const repository = { applyServiceClassificationUpdates: () => 0 } as never
     expect(() => store.apply(preview.previewToken, preview.expectedInventoryRevision, repository)).toThrow(CloudflareSnapshotStaleError)
   })

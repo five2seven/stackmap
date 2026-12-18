@@ -63,6 +63,34 @@ scheduled, incremental, and cloud restore are not supported.
 
 Portainer provenance is operational SQLite metadata and is intentionally absent from portable JSON backups. A successful full restore clears it transactionally; a failed restore preserves it.
 
+## Cloudflare route snapshot reconciliation
+
+StackMap can reconcile a verified Cloudflare route snapshot supplied by the operator. It never calls Cloudflare and never accepts a Cloudflare credential; Access policy configuration is reported, but enforcement is always unknown because configuration is not proof that a policy is applied.
+
+A snapshot is JSON:
+
+```json
+{
+  "accountId": "optional-account-id",
+  "source": "verified-export",
+  "capturedAt": "2026-12-17T00:00:00Z",
+  "routes": [
+    { "hostname": "app.example.test", "originHost": "192.0.2.10", "originPort": 8080, "accessConfigured": true }
+  ]
+}
+```
+
+`capturedAt` must include an explicit timezone and the snapshot must be less than 24 hours old when applied. A route matches only when its origin host equals exactly one host and its origin port equals exactly one published service port on that host. A hostname that maps to several origins is reported as ambiguous and never gets an automatic URL. Access enforcement is never inferred.
+
+Preview and apply from the repository checkout:
+
+```powershell
+node scripts/cloudflare-snapshot.mjs preview ./cloudflare-routes.json http://127.0.0.1:8088
+node scripts/cloudflare-snapshot.mjs apply <previewToken> <expectedInventoryRevision> http://127.0.0.1:8088
+```
+
+Apply requires the token and inventory revision from the preview, rechecks freshness and each service revision, and writes only blank application URLs and `unknown` exposure (set to `reverse-proxy`, never `public`). Existing values are preserved. A stale snapshot, stale preview, or concurrent edit fails closed without partial writes. Provenance is returned with the result and is not persisted.
+
 ## Cold `/config` backup and recovery
 
 For disaster recovery and image rollback, back up the full stopped `/config` directory:

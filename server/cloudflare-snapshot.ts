@@ -71,6 +71,18 @@ export interface CloudflareRejection {
   reason: string
 }
 
+export interface CloudflareServiceUpdate {
+  serviceId: string
+  serviceName: string
+  expectedRevision: number
+  expectedApplicationUrl: string
+  expectedExposure: Exposure
+  applicationUrl: string
+  exposure: Exposure
+  changes: Array<'applicationUrl' | 'exposure'>
+  routes: string[]
+}
+
 export interface CloudflarePlan {
   expectedInventoryRevision: number
   snapshot: {
@@ -82,6 +94,7 @@ export interface CloudflarePlan {
     provenance: string
   }
   records: CloudflareRecord[]
+  updates: CloudflareServiceUpdate[]
   unmatched: CloudflareRejection[]
   ambiguous: CloudflareRejection[]
   skipped: CloudflareRejection[]
@@ -104,6 +117,7 @@ export interface CloudflarePreviewResult {
   expectedInventoryRevision: number
   snapshot: CloudflarePlan['snapshot']
   records: CloudflareRecord[]
+  updates: CloudflareServiceUpdate[]
   unmatched: CloudflareRejection[]
   ambiguous: CloudflareRejection[]
   skipped: CloudflareRejection[]
@@ -162,9 +176,11 @@ export function planCloudflareSnapshot(
   const freshness = snapshotFreshness(snapshot, now, maxAgeMs)
   const routes = dedupeRoutes(snapshot.routes)
   const hostnamesByOrigin = new Map<string, Set<string>>()
+  const originsByHostname = new Map<string, Set<string>>()
   for (const route of routes) {
-    const key = `${route.originHost.toLowerCase()}\0${route.originPort}`
-    hostnamesByOrigin.set(key, (hostnamesByOrigin.get(key) ?? new Set()).add(route.hostname))
+    const originKey = `${route.originHost.toLowerCase()}\0${route.originPort}`
+    hostnamesByOrigin.set(originKey, (hostnamesByOrigin.get(originKey) ?? new Set()).add(route.hostname))
+    originsByHostname.set(route.hostname, (originsByHostname.get(route.hostname) ?? new Set()).add(originKey))
   }
   const records: CloudflareRecord[] = []
   const unmatched: CloudflareRejection[] = []
@@ -173,6 +189,11 @@ export function planCloudflareSnapshot(
 
   for (const route of routes) {
     const routeRef = { hostname: route.hostname, originHost: route.originHost, originPort: route.originPort }
+    // One hostname pointing at several origins cannot be attributed safely.
+    if ((originsByHostname.get(route.hostname)?.size ?? 0) > 1) {
+      ambiguous.push({ ...routeRef, reason: 'The hostname maps to more than one origin.' })
+      continue
+    }
     const hosts = inventory.hosts.filter((host) =>
       host.ipAddress === route.originHost || host.name.trim().toLowerCase() === route.originHost.toLowerCase())
     if (hosts.length === 0) {
@@ -202,30 +223,81 @@ export function planCloudflareSnapshot(
     records.push(planRecord(service, route))
   }
 
-  // A service reached by more than one tunnel hostname cannot get an automatic
-  // application URL: choosing one would be a guess.
-  const hostnamesPerService = new Map<string, Set<string>>()
-  for (const record of records) {
-    hostnamesPerService.set(record.serviceId, (hostnamesPerService.get(record.serviceId) ?? new Set()).add(record.route.hostname))
-  }
+  // One service can be reached through several routes. Group them into a single
+  // update so the atomic apply never issues two writes for the same revision.
+  const groups = new Map<string, CloudflareRecord[]>()
+  for (const record of records) groups.set(record.serviceId, [...(groups.get(record.serviceId) ?? []), record])
+  const updates: CloudflareServiceUpdate[] = []
+  let unchanged = 0
+  let manualPreserved = 0
   let urlConflicts = 0
-  for (const record of records) {
-    const conflict = (hostnamesPerService.get(record.serviceId)?.size ?? 0) > 1
-    const originConflict = (hostnamesByOrigin.get(`${record.route.originHost.toLowerCase()}\0${record.route.originPort}`)?.size ?? 0) > 1
-    if (!conflict && !originConflict) continue
-    urlConflicts += 1
-    record.reasons.push(conflict
-      ? 'Multiple tunnel hostnames map to this service; the application URL was not chosen.'
-      : 'Multiple hostnames share this origin; the application URL was not chosen.')
-    if (record.changes.includes('applicationUrl')) {
-      record.after.applicationUrl = record.before.applicationUrl
-      record.changes = record.changes.filter((change) => change !== 'applicationUrl')
+  for (const group of groups.values()) {
+    const base = group[0]
+    const hostnames = [...new Set(group.map((record) => record.route.hostname))].sort()
+    const singleHostname = hostnames.length === 1 ? hostnames[0] : undefined
+    const desiredUrl = singleHostname ? `https://${singleHostname}` : undefined
+    let applicationUrl = base.before.applicationUrl
+    let exposure = base.before.exposure
+    const reasons: string[] = []
+
+    if (!applicationUrl.trim()) {
+      if (desiredUrl) {
+        applicationUrl = desiredUrl
+        reasons.push(`Filled the blank application URL from the verified tunnel hostname ${singleHostname}.`)
+      } else {
+        urlConflicts += group.length
+        reasons.push('Several tunnel hostnames map to this service; the application URL was not chosen.')
+      }
+    } else if (!desiredUrl || applicationUrl.trim() !== desiredUrl) {
+      reasons.push('Existing application URL was preserved as manual.')
+    } else {
+      reasons.push('Application URL already matches the snapshot.')
     }
-    record.decision = record.changes.length ? 'update' : 'unchanged'
-    if (!record.changes.length) record.decision = 'manual-preserved'
+
+    if (exposure === 'unknown') {
+      exposure = 'reverse-proxy'
+      reasons.push('Exposure was unknown; set to reverse-proxy because the route terminates at Cloudflare. It is never classified public.')
+    } else if (exposure === 'reverse-proxy') {
+      reasons.push('Exposure is already reverse-proxy.')
+    } else {
+      reasons.push(`Existing exposure ${exposure} was preserved as manual.`)
+    }
+
+    const changes: CloudflareServiceUpdate['changes'] = []
+    if (applicationUrl !== base.before.applicationUrl) changes.push('applicationUrl')
+    if (exposure !== base.before.exposure) changes.push('exposure')
+    const manual = (base.before.applicationUrl.trim() !== '' && base.before.applicationUrl.trim() !== desiredUrl) ||
+      (base.before.exposure !== 'unknown' && base.before.exposure !== 'reverse-proxy')
+
+    group.forEach((record, index) => {
+      record.after = { applicationUrl, exposure }
+      record.changes = index === 0 ? changes : []
+      record.decision = changes.length ? (index === 0 ? 'update' : 'unchanged') : manual ? 'manual-preserved' : 'unchanged'
+      record.reasons.push(...reasons)
+      if (index > 0 && changes.length) {
+        record.reasons.push(`Grouped into one service update with ${group.length} routes; no separate write is made.`)
+      }
+    })
+
+    if (changes.length) {
+      updates.push({
+        serviceId: base.serviceId,
+        serviceName: base.serviceName,
+        expectedRevision: base.serviceRevision,
+        expectedApplicationUrl: base.before.applicationUrl,
+        expectedExposure: base.before.exposure,
+        applicationUrl,
+        exposure,
+        changes,
+        routes: hostnames,
+      })
+    } else if (manual) {
+      manualPreserved += 1
+    } else {
+      unchanged += 1
+    }
   }
 
-  const servicesMatched = new Set(records.map((record) => record.serviceId)).size
   return {
     expectedInventoryRevision: inventory.revision,
     snapshot: {
@@ -237,16 +309,17 @@ export function planCloudflareSnapshot(
       provenance: 'Operator-supplied verified route snapshot; no live Cloudflare API call was made.',
     },
     records,
+    updates,
     unmatched,
     ambiguous,
     skipped,
     summary: {
       routes: routes.length,
       matchedRoutes: records.length,
-      servicesMatched,
-      updates: records.filter((record) => record.decision === 'update').length,
-      unchanged: records.filter((record) => record.decision === 'unchanged').length,
-      manualPreserved: records.filter((record) => record.decision === 'manual-preserved').length,
+      servicesMatched: groups.size,
+      updates: updates.length,
+      unchanged,
+      manualPreserved,
       urlConflicts,
       unmatched: unmatched.length,
       ambiguous: ambiguous.length,
@@ -256,35 +329,6 @@ export function planCloudflareSnapshot(
 }
 
 function planRecord(service: InventoryService, route: CloudflareRoute): CloudflareRecord {
-  const reasons: string[] = []
-  let applicationUrl = service.applicationUrl
-  let exposure: Exposure = service.exposure
-  const desiredUrl = `https://${route.hostname}`
-
-  if (!service.applicationUrl.trim()) {
-    applicationUrl = desiredUrl
-    reasons.push(`Filled the blank application URL from the verified tunnel hostname ${route.hostname}.`)
-  } else if (service.applicationUrl.trim() !== desiredUrl) {
-    reasons.push('Existing application URL differs from the snapshot and was preserved as manual.')
-  } else {
-    reasons.push('Application URL already matches the snapshot.')
-  }
-
-  if (service.exposure === 'unknown') {
-    exposure = 'reverse-proxy'
-    reasons.push('Exposure was unknown; set to reverse-proxy because the route terminates at Cloudflare. It is never classified public.')
-  } else if (service.exposure === 'reverse-proxy') {
-    reasons.push('Exposure is already reverse-proxy.')
-  } else {
-    reasons.push(`Existing exposure ${service.exposure} was preserved as manual.`)
-  }
-
-  const changes: CloudflareRecord['changes'] = []
-  if (applicationUrl !== service.applicationUrl) changes.push('applicationUrl')
-  if (exposure !== service.exposure) changes.push('exposure')
-  const manual = (service.applicationUrl.trim() && service.applicationUrl.trim() !== desiredUrl) ||
-    (service.exposure !== 'unknown' && service.exposure !== 'reverse-proxy')
-
   return {
     serviceId: service.id,
     serviceName: service.name,
@@ -296,10 +340,10 @@ function planRecord(service: InventoryService, route: CloudflareRoute): Cloudfla
       enforcement: 'unknown',
     },
     before: { applicationUrl: service.applicationUrl, exposure: service.exposure },
-    after: { applicationUrl, exposure },
-    changes,
-    decision: changes.length ? 'update' : manual ? 'manual-preserved' : 'unchanged',
-    reasons,
+    after: { applicationUrl: service.applicationUrl, exposure: service.exposure },
+    changes: [],
+    decision: 'unchanged',
+    reasons: [],
   }
 }
 
@@ -311,7 +355,7 @@ export interface CloudflarePreviewStoreOptions {
 }
 
 export class CloudflarePreviewStore {
-  private readonly previews = new Map<string, { expiresAt: number; plan: CloudflarePlan }>()
+  private readonly previews = new Map<string, { expiresAt: number; plan: CloudflarePlan; snapshot: CloudflareSnapshot }>()
   private readonly now: () => number
   private readonly maxAgeMs: number
   private readonly ttlMs: number
@@ -330,12 +374,13 @@ export class CloudflarePreviewStore {
     const snapshot = parseCloudflareSnapshot(snapshotValue)
     const plan = planCloudflareSnapshot(snapshot, inventory, this.now(), this.maxAgeMs)
     const previewToken = randomBytes(32).toString('base64url')
-    this.previews.set(previewToken, { expiresAt: this.now() + this.ttlMs, plan })
+    this.previews.set(previewToken, { expiresAt: this.now() + this.ttlMs, plan, snapshot })
     return {
       previewToken,
       expectedInventoryRevision: plan.expectedInventoryRevision,
       snapshot: plan.snapshot,
       records: plan.records,
+      updates: plan.updates,
       unmatched: plan.unmatched,
       ambiguous: plan.ambiguous,
       skipped: plan.skipped,
@@ -354,28 +399,30 @@ export class CloudflarePreviewStore {
     if (preview.plan.expectedInventoryRevision !== expectedInventoryRevision) {
       throw new CloudflarePreviewInvalidError('The preview does not match the inventory revision.')
     }
-    if (preview.plan.snapshot.freshness.state !== 'fresh') {
+    // Freshness is time-sensitive: re-evaluate at apply, not only at preview.
+    const freshness = snapshotFreshness(preview.snapshot, this.now(), this.maxAgeMs)
+    if (freshness.state !== 'fresh') {
       throw new CloudflareSnapshotStaleError('The snapshot is stale. Capture a fresh verified snapshot.')
     }
-    const updates = preview.plan.records
-      .filter((record) => record.decision === 'update')
-      .map((record) => ({
-        id: record.serviceId,
-        expectedRevision: record.serviceRevision,
-        expectedApplicationUrl: record.before.applicationUrl,
-        expectedExposure: record.before.exposure,
-        applicationUrl: record.after.applicationUrl,
-        exposure: record.after.exposure,
-      }))
+    const updates = preview.plan.updates.map((update) => ({
+      id: update.serviceId,
+      expectedRevision: update.expectedRevision,
+      expectedApplicationUrl: update.expectedApplicationUrl,
+      expectedExposure: update.expectedExposure,
+      applicationUrl: update.applicationUrl,
+      exposure: update.exposure,
+    }))
     const applied = repository.applyServiceClassificationUpdates(updates, expectedInventoryRevision)
     this.previews.delete(previewToken)
     return {
       applied,
-      snapshot: preview.plan.snapshot,
+      snapshot: { ...preview.plan.snapshot, freshness },
       summary: preview.plan.summary,
-      appliedServices: preview.plan.records
-        .filter((record) => record.decision === 'update')
-        .map((record) => ({ serviceId: record.serviceId, serviceName: record.serviceName, changes: record.changes })),
+      appliedServices: preview.plan.updates.map((update) => ({
+        serviceId: update.serviceId,
+        serviceName: update.serviceName,
+        changes: update.changes,
+      })),
     }
   }
 
@@ -386,18 +433,20 @@ export class CloudflarePreviewStore {
 }
 
 function dedupeRoutes(routes: CloudflareRoute[]): CloudflareRoute[] {
-  const seen = new Map<string, CloudflareRoute>()
+  const grouped = new Map<string, CloudflareRoute[]>()
   for (const route of routes) {
     const key = `${route.hostname}\0${route.originHost.toLowerCase()}\0${route.originPort}`
-    const existing = seen.get(key)
-    if (!existing) seen.set(key, route)
-    else if (existing.accessConfigured !== route.accessConfigured && route.accessConfigured !== undefined) {
-      // Identical route with conflicting Access evidence: keep the conservative
-      // unknown value rather than claiming a policy exists.
-      seen.set(key, { ...existing, accessConfigured: existing.accessConfigured === true && route.accessConfigured === true })
-    }
+    grouped.set(key, [...(grouped.get(key) ?? []), route])
   }
-  return [...seen.values()]
+  return [...grouped.values()].map((group) => {
+    const accessValues = new Set(group.map((route) => route.accessConfigured))
+    // Any disagreement, including a missing value, is unknown. A set keeps this
+    // independent of route order and never turns a conflict into false.
+    const accessConfigured = accessValues.size === 1 ? group[0].accessConfigured : undefined
+    const { accessConfigured: _observedAccess, ...rest } = group[0]
+    void _observedAccess
+    return { ...rest, ...(accessConfigured === undefined ? {} : { accessConfigured }) }
+  })
 }
 
 function exactObject(value: unknown, required: string[], optional: string[] = []): Record<string, unknown> {
@@ -409,8 +458,11 @@ function exactObject(value: unknown, required: string[], optional: string[] = []
   return record
 }
 
+const TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/
+
 function timestamp(value: unknown): string {
-  if (typeof value !== 'string' || value.length > 64) throw invalid()
+  // A date without an explicit timezone is ambiguous, so it is rejected.
+  if (typeof value !== 'string' || value.length > 64 || !TIMESTAMP_PATTERN.test(value)) throw invalid()
   const parsed = Date.parse(value)
   if (!Number.isFinite(parsed)) throw invalid()
   return new Date(parsed).toISOString()
