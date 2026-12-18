@@ -1,5 +1,29 @@
 # Release Notes
 
+## StackMap v1.5.2
+
+### Highlights
+
+- Exposure is never classified or overwritten from container metadata. Published ports prove neither LAN-only reachability nor the absence of public exposure, and a named network does not prove an internal-only topology. Manual and verified tunnel classifications are preserved.
+- Stopped containers are distinct from missing ones: ports are recorded as `unknown` rather than `none`, previously owned port rows and their fingerprint are retained, and the dashboard reports a separate `Stopped` count.
+- Completeness keeps named volumes, no mounts, and secret-only mounts as valid not-applicable evidence, does not require separate port rows for host networking, and only treats a service as stateless when observation evidence says so.
+- Portainer reconciliation discovers dependencies only from explicit Compose metadata. Absent, malformed, or truncated labels are `unknown`; an explicit empty label is `none`. Targets must resolve through current container bindings in the same environment; manual edges are preserved and removed observed edges are not resurrected while the source is unknown.
+- The duplicated `Unclassified` summary card is removed, and a successful **Sync now** re-enables the action without a reload.
+
+### Upgrade guidance
+
+No database schema change. Keep the same `/config` mount and make a cold backup before replacing the image. The 1.5.1 image remains a valid rollback target for the same database.
+
+### Known limitations
+
+- Exposure classification remains manual or tunnel-verified; StackMap does not infer reachability from Docker metadata.
+- Dependency targets created in the same cycle converge on the next cycle, and the import preview does not display discovered dependencies.
+- Cloudflare route reconciliation remains a separate follow-up.
+
+### Validation
+
+Release-candidate validation covers stopped versus running port ownership, exposure preservation and non-overwrite, host-network and named-volume completeness, Compose dependency provenance (absent, malformed, empty, unresolved, removed, cross-environment, manual edges), duplicate summary removal, Sync now status, the complete application and demo suites, both builds, and the Linux/amd64 container validation.
+
 ## StackMap v1.5.1
 
 ### Highlights
