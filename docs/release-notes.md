@@ -1,5 +1,29 @@
 # Release Notes
 
+## StackMap v1.5.3
+
+### Highlights
+
+- Adds opt-in reconciliation of a verified Cloudflare route snapshot supplied by the operator. StackMap never contacts Cloudflare and never accepts a Cloudflare credential.
+- Matching is exact: the origin host must equal one host and the origin port must equal one published service port on that host. Unmatched, ambiguous, and skipped routes are reported, never guessed.
+- Preview shows per-record before/after values, reasons, snapshot freshness, and Access configuration. Access enforcement is always unknown because configuration is not proof that a policy is applied.
+- Apply requires the preview token and inventory revision, rechecks freshness, and updates each service once. It fills only blank application URLs and `unknown` exposure, setting exposure to `reverse-proxy` and never `public`; manual values are preserved.
+- A documented CLI (`scripts/cloudflare-snapshot.mjs`) provides the operator preview/apply workflow.
+
+### Upgrade guidance
+
+No database schema change. Keep the same `/config` mount and make a cold backup before replacing the image. The 1.5.2 image remains a valid rollback target for the same database.
+
+### Known limitations
+
+- The snapshot is manual input: there is no live Cloudflare source and no automatic refresh. Provenance is returned with the result but not persisted.
+- Exposure classification outside a verified tunnel snapshot remains manual.
+- No UI is provided for snapshot reconciliation; the CLI and HTTP API are the interface.
+
+### Validation
+
+Release-candidate validation covers strict snapshot parsing, exact matching, ambiguous hostnames and origins, grouped per-service updates, order-independent Access evidence, manual preservation, revision and freshness conflicts, existing request-trust gates, the complete application and demo suites, both builds, and Linux/amd64 container validation.
+
 ## StackMap v1.5.2
 
 ### Highlights
