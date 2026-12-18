@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 1.5.2
+
+### Changed
+
+- Exposure is no longer classified or overwritten from container metadata. Docker bindings do not prove reachability: loopback can be routed or tunnelled, and a named network does not prove an internal-only topology. Manual and verified tunnel classifications are preserved.
+- A stopped container is distinct from a missing one: its port state is `unknown`, and previously owned port rows and their observed fingerprint are retained until ports are observable again. The dashboard shows a separate `Stopped` count.
+- Completeness treats host networking as not requiring separate port rows, while named volumes, no mounts, and secret-only mounts remain valid not-applicable evidence. Statelessness is only accepted from observation evidence.
+- Portainer reconciliation discovers dependencies only from explicit Docker Compose metadata. Absent, malformed, or truncated labels are `unknown`; only an explicit empty label is `none`. Targets resolve through current container bindings within one environment, manual edges are preserved, and removed observed edges are not resurrected while the source is unknown.
+- Removed a duplicated `Unclassified` summary card. A successful **Sync now** response now reports `running: false`, so the action re-enables without a page reload.
+
+### Security
+
+- Refreshed the locked `semver` dependency to patched `7.8.6` for the audit gate.
+
 ## 1.5.1
 
 ### Fixed
