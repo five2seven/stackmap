@@ -151,6 +151,15 @@ export interface PortainerSyncFailure {
 }
 export type PortainerImportStage = 'source' | 'host' | 'service' | 'children' | 'binding' | 'revision'
 
+export interface ServiceClassificationUpdate {
+  id: string
+  expectedRevision: number
+  expectedApplicationUrl: string
+  expectedExposure: InventoryService['exposure']
+  applicationUrl: string
+  exposure: InventoryService['exposure']
+}
+
 export class SqliteInventoryRepository {
   constructor(
     private readonly connection: Database.Database,
@@ -661,8 +670,45 @@ export class SqliteInventoryRepository {
     })
   }
 
-  deleteService(id: string, expectedRevision: number): void {
-    validateId(id)
+  /**
+   * Apply a reviewed set of classification changes atomically. Every service is
+   * matched on its previewed revision and on the exact previous values, so a
+   * concurrent manual edit or a stale preview fails the whole transaction.
+   */
+  applyServiceClassificationUpdates(
+    updates: ServiceClassificationUpdate[],
+    expectedInventoryRevision: number,
+  ): number {
+    if (!updates.length) return 0
+    return this.mutate(() => {
+      const { revision } = this.readInventoryRevision()
+      if (revision !== expectedInventoryRevision) {
+        throw new InventoryConflictError('The inventory changed after preview.')
+      }
+      const statement = this.connection.prepare(`
+        UPDATE services SET
+          application_url = ?, exposure = ?, revision = revision + 1, updated_at = ?
+        WHERE id = ? AND revision = ? AND application_url = ? AND exposure = ?
+      `)
+      for (const update of updates) {
+        const result = statement.run(
+          update.applicationUrl,
+          update.exposure,
+          this.now(),
+          update.id,
+          update.expectedRevision,
+          update.expectedApplicationUrl,
+          update.expectedExposure,
+        )
+        if (result.changes !== 1) {
+          throw new InventoryConflictError('A matched service changed after preview.')
+        }
+      }
+      return updates.length
+    })
+  }
+
+  deleteService(id: string, expectedRevision: number): void {    validateId(id)
     validateRevision(expectedRevision)
     this.mutate(() => {
       const dependentIds = this.connection
