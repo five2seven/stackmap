@@ -16,6 +16,7 @@ import { ComposePreviewService } from './compose.js'
 import { composeApiError, registerComposeApi } from './compose-api.js'
 import { PortainerSyncService } from './portainer-sync.js'
 import { portainerSyncApiError, registerPortainerSyncApi } from './portainer-sync-api.js'
+import { cloudflareApiError, registerCloudflareApi } from './cloudflare-api.js'
 
 export interface BuildAppOptions {
   database: StackMapDatabase
@@ -46,6 +47,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       if (composeError) return reply.code(composeError.status).send({ error: { code: composeError.code, message: composeError.message, requestId: request.id } })
       const dockerError = dockerApiError(error)
       if (dockerError) return reply.code(dockerError.status).send({ error: { code: dockerError.code, message: dockerError.message, requestId: request.id } })
+      const cloudflareError = cloudflareApiError(error)
+      if (cloudflareError) return reply.code(cloudflareError.status).send({ error: { code: cloudflareError.code, message: cloudflareError.message, requestId: request.id } })
       const syncError = portainerSyncApiError(error)
       if (syncError) return reply.code(syncError.status).send({ error: { code: syncError.code, message: syncError.message, requestId: request.id } })
       const portainerError = portainerApiError(error)
@@ -108,6 +111,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     portainerSync.start()
     app.addHook('onClose', async () => portainerSync.stop())
   }
+  registerCloudflareApi(app, inventoryRepository)
   registerComposeApi(app, new ComposePreviewService(() => inventoryRepository.inventorySnapshot(), inventoryRepository))
   registerDockerApi(app, options.dockerTargets?.length
     ? new DockerDiscoveryService(options.dockerTargets, () => inventoryRepository.inventorySnapshot(), inventoryRepository, options.dockerFetcher)
