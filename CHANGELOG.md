@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 1.5.3
+
+### Added
+
+- Opt-in reconciliation of an operator-supplied, verified Cloudflare route snapshot, with no Cloudflare credential and no live API call. Strict bounded validation, exact origin host plus published port matching, per-record preview reasons, explicit snapshot freshness, and Access configuration reported while enforcement stays unknown.
+- Revision-safe atomic apply that only fills blank application URLs and `unknown` exposure (set to `reverse-proxy`, never `public`), preserves manual values, groups multiple routes for one service into a single update, and fails closed on stale previews, stale snapshots, or concurrent edits.
+- A documented operator command, `scripts/cloudflare-snapshot.mjs`, for preview and apply.
+
 ## 1.5.2
 
 ### Changed
