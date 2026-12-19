@@ -117,6 +117,8 @@ export interface PortainerSyncHostSelection {
 export interface PortainerSyncServiceSelection {
   environmentId: number
   identity: string
+  /** Previous record key when a container was renamed but kept its container ID. */
+  replacesIdentity?: string
   containerId: string
   serviceId?: string
   create?: NewInventoryService
@@ -199,17 +201,56 @@ export class SqliteInventoryRepository {
   }
 
   /**
-   * Container-to-service identity across every configured source. Container IDs
-   * are engine-global, so a container imported or synced by Portainer resolves
-   * to the same service when the Docker source reconciles it (and vice versa).
+   * Container-to-service identity across every configured source, grouped so a
+   * caller can fail closed when sources disagree. Container IDs are
+   * engine-global, so a container imported or synced by Portainer resolves to
+   * the same service when the Docker source reconciles it (and vice versa).
    */
-  containerServiceBindings(): Array<{ containerId: string; serviceId: string }> {
+  containerServiceBindings(): Array<{ containerId: string; serviceIds: string[] }> {
     const rows = this.connection.prepare(`
       SELECT container_id, service_id FROM portainer_container_bindings WHERE service_id IS NOT NULL
       UNION
       SELECT container_id, service_id FROM portainer_sync_services WHERE service_id IS NOT NULL
     `).all() as Array<{ container_id: string; service_id: string }>
-    return rows.map((row) => ({ containerId: row.container_id, serviceId: row.service_id }))
+    const grouped = new Map<string, Set<string>>()
+    for (const row of rows) {
+      if (!grouped.has(row.container_id)) grouped.set(row.container_id, new Set())
+      grouped.get(row.container_id)!.add(row.service_id)
+    }
+    return [...grouped.entries()].map(([containerId, serviceIds]) => ({ containerId, serviceIds: [...serviceIds].sort() }))
+  }
+
+  /** Every reconciliation record across origins, for deterministic cross-source ownership. */
+  syncSourceRecords(): Array<PortainerSyncRecord & { origin: string }> {
+    const rows = this.connection.prepare(`
+      SELECT origin, environment_id, identity, container_id, service_id, observed_json, last_seen_at, missing_since
+      FROM portainer_sync_services ORDER BY origin, environment_id, identity
+    `).all() as Array<{
+      origin: string; environment_id: number; identity: string; container_id: string; service_id: string | null
+      observed_json: string; last_seen_at: string; missing_since: string | null
+    }>
+    return rows.map((row) => ({
+      origin: row.origin,
+      environmentId: row.environment_id,
+      identity: row.identity,
+      containerId: row.container_id,
+      ...(row.service_id ? { serviceId: row.service_id } : {}),
+      observed: row.observed_json,
+      lastSeenAt: row.last_seen_at,
+      ...(row.missing_since ? { missingSince: row.missing_since } : {}),
+    }))
+  }
+
+  /** Origins that currently hold a record or import binding for each service. */
+  serviceSourceOrigins(): Array<{ serviceId: string; origin: string }> {
+    const rows = this.connection.prepare(`
+      SELECT service_id, origin FROM portainer_sync_services WHERE service_id IS NOT NULL
+      UNION
+      SELECT b.service_id, s.origin
+      FROM portainer_container_bindings b JOIN portainer_sources s ON s.id = b.source_id
+      WHERE b.service_id IS NOT NULL
+    `).all() as Array<{ service_id: string; origin: string }>
+    return rows.map((row) => ({ serviceId: row.service_id, origin: row.origin }))
   }
 
   importPortainer(selection: PortainerImportSelection): PortainerImportResult {
@@ -452,6 +493,13 @@ export class SqliteInventoryRepository {
         const serviceId = item.create?.id ?? item.update?.service.id ?? item.serviceId
         if (!serviceId) throw new InventoryValidationError('A sync service entry requires a service identity')
         bindContainer.run(sourceId, item.environmentId, item.containerId, serviceId, sourceAt)
+        if (item.replacesIdentity && item.replacesIdentity !== item.identity) {
+          // A container kept its engine ID but was renamed: move the record
+          // instead of leaving a permanent "missing" row under the old name.
+          this.connection.prepare(
+            'DELETE FROM portainer_sync_services WHERE origin = ? AND environment_id = ? AND identity = ?',
+          ).run(plan.origin, item.environmentId, item.replacesIdentity)
+        }
         recordContainer.run(plan.origin, item.environmentId, item.identity, item.containerId, serviceId, item.observed, sourceAt)
       }
 

@@ -190,6 +190,46 @@ export class DiscoverySyncService {
     const inventory = this.repository.inventorySnapshot()
     const bindings = this.repository.portainerBindings(this.source.origin)
     const records = this.repository.portainerSyncRecords(this.source.origin)
+    const allRecords = this.repository.syncSourceRecords()
+    const sourceOrigins = new Map<string, Set<string>>()
+    for (const item of this.repository.serviceSourceOrigins()) {
+      if (!sourceOrigins.has(item.serviceId)) sourceOrigins.set(item.serviceId, new Set())
+      sourceOrigins.get(item.serviceId)!.add(item.origin)
+    }
+    // One authoritative owner per service: the origin with the most recent
+    // observation wins; ties break deterministically (Portainer before Docker,
+    // then lexical origin). Non-owners never write the service-level
+    // observation row, so a source cannot erase another source's evidence.
+    const latestByService = new Map<string, { origin: string; lastSeenAt: string }>()
+    const latestOtherByService = new Map<string, { origin: string; lastSeenAt: string; observed: string }>()
+    for (const item of allRecords) {
+      if (!item.serviceId) continue
+      const current = latestByService.get(item.serviceId)
+      if (!current || item.lastSeenAt > current.lastSeenAt || (item.lastSeenAt === current.lastSeenAt && preferOrigin(item.origin, current.origin))) {
+        latestByService.set(item.serviceId, { origin: item.origin, lastSeenAt: item.lastSeenAt })
+      }
+      if (item.origin === this.source.origin) continue
+      const other = latestOtherByService.get(item.serviceId)
+      if (!other || item.lastSeenAt > other.lastSeenAt || (item.lastSeenAt === other.lastSeenAt && preferOrigin(item.origin, other.origin))) {
+        latestOtherByService.set(item.serviceId, { origin: item.origin, lastSeenAt: item.lastSeenAt, observed: item.observed })
+      }
+    }
+    const ownsService = (serviceId: string, observedNow: boolean): boolean => {
+      const latest = latestByService.get(serviceId)
+      if (!latest) return true
+      if (!observedNow) return latest.origin === this.source.origin
+      if (attemptedAt > latest.lastSeenAt) return true
+      if (attemptedAt < latest.lastSeenAt) return false
+      if (latest.origin === this.source.origin) return true
+      return preferOrigin(this.source.origin, latest.origin)
+    }
+    const crossPreviousFor = (serviceId: string): ObservedSnapshot | undefined => {
+      const other = latestOtherByService.get(serviceId)
+      return other ? parseObserved(other.observed) : undefined
+    }
+    const crossBindings = this.repository.containerServiceBindings()
+    const crossBindingById = new Map(crossBindings.filter((item) => item.serviceIds.length === 1).map((item) => [item.containerId, item.serviceIds[0]]))
+    const ambiguousContainerIds = new Set(crossBindings.filter((item) => item.serviceIds.length > 1).map((item) => item.containerId))
     const environments = (await this.source.client.environments(this.source.token)).filter(this.source.environmentFilter ?? (() => true))
 
     const discovered: Array<{ environment: PortainerEndpoint; containers: DockerContainer[]; mapped: ReturnType<typeof mapEnvironment> }> = []
@@ -253,14 +293,18 @@ export class DiscoverySyncService {
       // configured source (for example a Portainer import or sync) so Docker and
       // Portainer reconcile one service instead of creating duplicates when a
       // container is renamed or its compose service name changes.
-      for (const item of this.repository.containerServiceBindings()) {
-        if (!boundByContainerId.has(item.containerId)) boundByContainerId.set(item.containerId, item.serviceId)
+      for (const [containerId, serviceId] of crossBindingById) {
+        if (!boundByContainerId.has(containerId)) boundByContainerId.set(containerId, serviceId)
       }
       for (const candidate of mapped.services) {
         const identity = normalizeIdentity(candidate.containerName, candidate.containerId)
-        seen.add(`${environment.id}\0${identity}`)
         const raw = containersById.get(candidate.containerId)
+        // A rename keeps the engine container ID: adopt the existing record so
+        // the old identity does not linger as permanently missing.
         const record = records.find((item) => item.environmentId === environment.id && item.identity === identity)
+          ?? records.find((item) => item.environmentId === environment.id && item.containerId === candidate.containerId)
+        seen.add(`${environment.id}\0${identity}`)
+        if (record) seen.add(`${environment.id}\0${record.identity}`)
         const binding = bindings.containers.find((item) => item.environmentId === environment.id && item.containerId === candidate.containerId)
         let existing = record?.serviceId
           ? inventory.services.find((item) => item.id === record.serviceId)
@@ -268,8 +312,18 @@ export class DiscoverySyncService {
             ? inventory.services.find((item) => item.id === binding.serviceId)
             : undefined
         if (!existing) {
-          const crossSource = boundByContainerId.get(candidate.containerId)
-          if (crossSource) existing = inventory.services.find((item) => item.id === crossSource)
+          const crossSource = crossBindingById.get(candidate.containerId)
+          if (crossSource) {
+            const match = inventory.services.find((item) => item.id === crossSource)
+            // Adopt only when the verified host agrees; a stale or foreign
+            // mapping must not merge records across hosts.
+            if (match && match.hostId !== hostId) { summary.conflicts += 1; continue }
+            existing = match
+          } else if (ambiguousContainerIds.has(candidate.containerId)) {
+            // Sources disagree about which service owns this container ID.
+            summary.conflicts += 1
+            continue
+          }
         }
         if (!existing) {
           const nameMatches = inventory.services.filter((item) => item.containerName.trim().toLowerCase() === identity)
@@ -279,25 +333,47 @@ export class DiscoverySyncService {
         }
 
         let serviceId: string
+        let wroteObservation = false
         const dependency = resolveDependencies(raw?.compose, composeTargets, boundByContainerId)
         const portsObservable = raw !== undefined && ['running', 'restarting'].includes(raw.state.trim().toLowerCase()) && !raw.networks.includes('host')
+        const replacesIdentity = record && record.identity !== identity ? { replacesIdentity: record.identity } : {}
         if (existing) {
           const previous = record ? parseObserved(record.observed) : undefined
-          const reconciled = reconcile(existing, candidate, previous, now, dependency, portsObservable)
-          const observed = JSON.stringify(observedSnapshot(reconciled.service, candidate, dependency, reconciled.observedDependencyIds, portsObservable, previous?.ports))
-          services.push({
-            environmentId: environment.id,
-            identity,
-            containerId: candidate.containerId,
-            serviceId: existing.id,
-            ...(reconciled.changed ? { update: { service: reconciled.service, expectedRevision: existing.revision } } : {}),
-            observed,
-          })
-          summary.manualFieldsPreserved += reconciled.manual
-          summary.conflicts += reconciled.conflicts
-          summary.secretMountsSkipped += reconciled.secretMounts
-          if (reconciled.changed) summary.updatedServices += 1
-          else summary.unchangedServices += 1
+          const crossPrevious = crossPreviousFor(existing.id)
+          if (ownsService(existing.id, true)) {
+            const reconciled = reconcile(existing, candidate, previous, crossPrevious, now, dependency, portsObservable)
+            const observed = JSON.stringify(observedSnapshot(reconciled.service, candidate, dependency, reconciled.observedDependencyIds, portsObservable, previous?.ports ?? crossPrevious?.ports))
+            services.push({
+              environmentId: environment.id,
+              identity,
+              ...replacesIdentity,
+              containerId: candidate.containerId,
+              serviceId: existing.id,
+              ...(reconciled.changed ? { update: { service: reconciled.service, expectedRevision: existing.revision } } : {}),
+              observed,
+            })
+            summary.manualFieldsPreserved += reconciled.manual
+            summary.conflicts += reconciled.conflicts
+            summary.secretMountsSkipped += reconciled.secretMounts
+            if (reconciled.changed) summary.updatedServices += 1
+            else summary.unchangedServices += 1
+            wroteObservation = true
+          } else {
+            // Another source is the authoritative observer this cycle. Update
+            // only this source's presence record; never claim fields or the
+            // service-level observation row.
+            services.push({
+              environmentId: environment.id,
+              identity,
+              ...replacesIdentity,
+              containerId: candidate.containerId,
+              serviceId: existing.id,
+              observed: record?.observed ?? JSON.stringify({
+                dockerImage: '', network: '', status: existing.status, ports: [], paths: [], dependencyIds: [],
+              } satisfies ObservedSnapshot),
+            })
+            summary.unchangedServices += 1
+          }
           serviceId = existing.id
         } else {
           const created = createService(candidate, hostId, now)
@@ -313,13 +389,16 @@ export class DiscoverySyncService {
           summary.createdServices += 1
           summary.secretMountsSkipped += candidate.paths.filter((item) => isSensitiveHostPath(item.hostPath)).length
           serviceId = created.id
+          wroteObservation = true
         }
         boundByContainerId.set(candidate.containerId, serviceId)
-        if (dependency.state === 'explicit') summary.dependencyLinks += dependency.targetIds.filter((id) => id !== serviceId).length
-        else if (dependency.state === 'none') summary.dependencyNone += 1
-        else summary.dependencyUnknown += 1
+        if (wroteObservation) {
+          if (dependency.state === 'explicit') summary.dependencyLinks += dependency.targetIds.filter((id) => id !== serviceId).length
+          else if (dependency.state === 'none') summary.dependencyNone += 1
+          else summary.dependencyUnknown += 1
+          observations.push({ serviceId, ...classifyObservation(raw, attemptedAt) })
+        }
         matchedServiceIds.add(serviceId)
-        observations.push({ serviceId, ...classifyObservation(raw, attemptedAt) })
         summary.namedVolumesSkipped += candidate.warnings.filter(({ code }) => code === 'VOLUME_SKIPPED').length
         summary.warnings += candidate.warnings.length
       }
@@ -332,18 +411,40 @@ export class DiscoverySyncService {
       summary.missingContainers += 1
     }
 
-    for (const service of inventory.services) {
-      if (matchedServiceIds.has(service.id)) continue
-      const record = records.find((item) => item.serviceId === service.id)
-      const legacy = bindings.containers.some((item) => item.serviceId === service.id)
+    // Absence is only asserted by the source that last observed the service and
+    // only when no other source still holds a record or binding for it. A
+    // vanished source must never erase another successful source's evidence,
+    // and a failed or unknown source is not proof of absence.
+    const absentServiceIds = new Set<string>()
+    for (const record of records) {
+      if (!record.serviceId || matchedServiceIds.has(record.serviceId) || absentServiceIds.has(record.serviceId)) continue
+      if (!inventory.services.some((item) => item.id === record.serviceId)) continue
+      if (!ownsService(record.serviceId, false)) continue
+      if ([...(sourceOrigins.get(record.serviceId) ?? [])].some((origin) => origin !== this.source.origin)) continue
+      absentServiceIds.add(record.serviceId)
       observations.push({
-        serviceId: service.id,
-        source: record ? 'sync' : legacy ? 'legacy' : 'manual',
+        serviceId: record.serviceId,
+        source: 'sync',
         containerPresent: false,
         ports: 'unknown',
         mounts: 'unknown',
         network: 'unknown',
-        ...(record?.lastSeenAt ? { lastSeenAt: record.lastSeenAt } : {}),
+        lastSeenAt: record.lastSeenAt,
+      })
+    }
+    for (const bound of bindings.containers) {
+      if (!bound.serviceId || matchedServiceIds.has(bound.serviceId) || absentServiceIds.has(bound.serviceId)) continue
+      if (records.some((item) => item.serviceId === bound.serviceId)) continue
+      if (!ownsService(bound.serviceId, false)) continue
+      if ([...(sourceOrigins.get(bound.serviceId) ?? [])].some((origin) => origin !== this.source.origin)) continue
+      absentServiceIds.add(bound.serviceId)
+      observations.push({
+        serviceId: bound.serviceId,
+        source: 'legacy',
+        containerPresent: false,
+        ports: 'unknown',
+        mounts: 'unknown',
+        network: 'unknown',
       })
     }
 
@@ -373,6 +474,13 @@ export class DiscoverySyncService {
     const byAddress = candidate.ipAddress
       ? inventory.hosts.filter((item) => item.ipAddress === candidate.ipAddress)
       : []
+    const nameMatches = inventory.hosts.filter((item) => item.name.trim().toLowerCase() === candidate.name.trim().toLowerCase())
+    // Address and name must not identify different hosts: that is ambiguous and
+    // could create a duplicate host for the same engine.
+    if (byAddress.length === 1 && nameMatches.length === 1 && byAddress[0].id !== nameMatches[0].id) {
+      summary.hostConflicts += 1
+      return undefined
+    }
     if (byAddress.length === 1) {
       hosts.push({ environmentId, hostId: byAddress[0].id })
       return byAddress[0].id
@@ -381,7 +489,6 @@ export class DiscoverySyncService {
       summary.hostConflicts += 1
       return undefined
     }
-    const nameMatches = inventory.hosts.filter((item) => item.name.trim().toLowerCase() === candidate.name.trim().toLowerCase())
     if (nameMatches.length === 1) {
       hosts.push({ environmentId, hostId: nameMatches[0].id })
       return nameMatches[0].id
@@ -418,6 +525,18 @@ export class DiscoverySyncService {
 function normalizeIdentity(containerName: string, containerId: string): string {
   const name = containerName.trim().toLowerCase()
   return (name || containerId.trim().toLowerCase()).slice(0, MAX_IDENTITY_LENGTH)
+}
+
+/**
+ * Deterministic cross-source precedence. Portainer is the richer source, then
+ * Docker targets, then lexical origin order. Only used to break ties between
+ * observations with the same timestamp.
+ */
+function preferOrigin(candidate: string, current: string): boolean {
+  const rank = (origin: string) => origin.startsWith('docker:') ? 1 : 0
+  const left = rank(candidate)
+  const right = rank(current)
+  return left < right || (left === right && candidate < current)
 }
 
 function isSensitiveHostPath(value: string): boolean {
@@ -459,6 +578,7 @@ function reconcile(
   existing: InventoryService,
   candidate: PortainerServiceCandidate,
   previous: ObservedSnapshot | undefined,
+  crossPrevious: ObservedSnapshot | undefined,
   now: string,
   dependency: DependencyDiscovery,
   portsObservable: boolean,
@@ -472,10 +592,15 @@ function reconcile(
   const scalar = (key: 'dockerImage' | 'network' | 'status') => {
     const observed = candidate[key]
     const target = next as unknown as Record<string, unknown>
-    const prior = previous as unknown as Record<string, unknown> | undefined
+    // A field is owned when it still equals what either source last observed;
+    // otherwise a human changed it and it is preserved.
+    const priors = [previous, crossPrevious]
+      .map((snapshot) => snapshot as unknown as Record<string, unknown> | undefined)
+      .map((snapshot) => snapshot?.[key])
+      .filter((value) => value !== undefined)
     if (!observed || target[key] === observed) return
     if (!target[key]) { target[key] = observed; changed = true; return }
-    if (prior && target[key] === prior[key]) { target[key] = observed; changed = true; return }
+    if (priors.includes(target[key])) { target[key] = observed; changed = true; return }
     manual += 1
   }
   scalar('dockerImage')
@@ -485,7 +610,7 @@ function reconcile(
   // A stopped or host-networked container does not report a complete port list.
   // Keep the last known owned rows and their fingerprint; absence is not removal.
   if (portsObservable) {
-    const oldPorts = previous?.ports ?? []
+    const oldPorts = previous?.ports ?? crossPrevious?.ports ?? []
     const oldPortsById = new Map(oldPorts.map((port) => [port.id, port]))
     const currentPortsById = new Map(next.ports.map((port) => [port.id, port]))
     const matchedOldPorts = new Set<string>()
@@ -537,7 +662,7 @@ function reconcile(
 
   }
 
-  const oldPaths = previous?.paths ?? []
+  const oldPaths = previous?.paths ?? crossPrevious?.paths ?? []
   const oldPathsById = new Map(oldPaths.map((item) => [item.id, item]))
   const currentPathsById = new Map(next.paths.map((item) => [item.id, item]))
   const matchedOldPaths = new Set<string>()
@@ -593,7 +718,7 @@ function reconcile(
   // Dependencies are merged, never replaced wholesale: edges not written by a
   // previous sync are treated as manual and preserved. "unknown" keeps the last
   // observed set; "none" is only asserted from verified compose metadata.
-  const previousDependencyIds = previous?.dependencyIds ?? []
+  const previousDependencyIds = [...new Set([...(previous?.dependencyIds ?? []), ...(crossPrevious?.dependencyIds ?? [])])]
   const manualDependencyIds = next.dependencyIds.filter((id) => !previousDependencyIds.includes(id))
   const observedDependencyIds = (dependency.state === 'explicit'
     ? dependency.targetIds
