@@ -62,6 +62,14 @@ export interface DiscoverySyncStatus {
 }
 
 interface ObservedSnapshot {
+  /**
+   * True only for snapshots written by the authoritative source. Non-owner
+   * runs never claim provenance, so an empty record cannot hide an older
+   * applied snapshot.
+   */
+  applied?: boolean
+  /** Exact values this source last wrote for scalar fields. */
+  appliedFields?: Partial<Record<'dockerImage' | 'network' | 'status', string>>
   dockerImage: string
   network: string
   status: InventoryService['status']
@@ -191,27 +199,17 @@ export class DiscoverySyncService {
     const bindings = this.repository.portainerBindings(this.source.origin)
     const records = this.repository.portainerSyncRecords(this.source.origin)
     const allRecords = this.repository.syncSourceRecords()
-    const sourceOrigins = new Map<string, Set<string>>()
-    for (const item of this.repository.serviceSourceOrigins()) {
-      if (!sourceOrigins.has(item.serviceId)) sourceOrigins.set(item.serviceId, new Set())
-      sourceOrigins.get(item.serviceId)!.add(item.origin)
-    }
-    // One authoritative owner per service: the origin with the most recent
-    // observation wins; ties break deterministically (Portainer before Docker,
-    // then lexical origin). Non-owners never write the service-level
-    // observation row, so a source cannot erase another source's evidence.
+    // One authoritative writer per service per cycle: the origin with the most
+    // recent observation wins; ties break deterministically (Portainer before
+    // Docker, then lexical origin). Non-owners never write fields or the
+    // service-level observation row, so a source cannot erase another source's
+    // evidence.
     const latestByService = new Map<string, { origin: string; lastSeenAt: string }>()
-    const latestOtherByService = new Map<string, { origin: string; lastSeenAt: string; observed: string }>()
     for (const item of allRecords) {
       if (!item.serviceId) continue
       const current = latestByService.get(item.serviceId)
       if (!current || item.lastSeenAt > current.lastSeenAt || (item.lastSeenAt === current.lastSeenAt && preferOrigin(item.origin, current.origin))) {
         latestByService.set(item.serviceId, { origin: item.origin, lastSeenAt: item.lastSeenAt })
-      }
-      if (item.origin === this.source.origin) continue
-      const other = latestOtherByService.get(item.serviceId)
-      if (!other || item.lastSeenAt > other.lastSeenAt || (item.lastSeenAt === other.lastSeenAt && preferOrigin(item.origin, other.origin))) {
-        latestOtherByService.set(item.serviceId, { origin: item.origin, lastSeenAt: item.lastSeenAt, observed: item.observed })
       }
     }
     const ownsService = (serviceId: string, observedNow: boolean): boolean => {
@@ -223,9 +221,27 @@ export class DiscoverySyncService {
       if (latest.origin === this.source.origin) return true
       return preferOrigin(this.source.origin, latest.origin)
     }
-    const crossPreviousFor = (serviceId: string): ObservedSnapshot | undefined => {
-      const other = latestOtherByService.get(serviceId)
-      return other ? parseObserved(other.observed) : undefined
+    // Field ownership considers only the exact snapshot a source last applied.
+    // Historical observations (especially from non-owners) are not ownership.
+    const appliedSnapshotFor = (serviceId: string): ObservedSnapshot | undefined => {
+      let best: { lastSeenAt: string; origin: string; snapshot: ObservedSnapshot } | undefined
+      for (const item of allRecords) {
+        if (item.serviceId !== serviceId) continue
+        const snapshot = parseObserved(item.observed)
+        if (!snapshot?.applied) continue
+        if (!best || item.lastSeenAt > best.lastSeenAt || (item.lastSeenAt === best.lastSeenAt && preferOrigin(item.origin, best.origin))) {
+          best = { lastSeenAt: item.lastSeenAt, origin: item.origin, snapshot }
+        }
+      }
+      return best?.snapshot
+    }
+    // Current presence claim per service from every other source. A record
+    // without missingSince is a presence (or unknown/stale) claim and suppresses
+    // absence; only explicit missing records allow another source to assert it.
+    const otherSourcePresent = new Set<string>()
+    for (const item of allRecords) {
+      if (!item.serviceId || item.origin === this.source.origin) continue
+      if (item.missingSince === undefined) otherSourcePresent.add(item.serviceId)
     }
     const crossBindings = this.repository.containerServiceBindings()
     const crossBindingById = new Map(crossBindings.filter((item) => item.serviceIds.length === 1).map((item) => [item.containerId, item.serviceIds[0]]))
@@ -272,6 +288,7 @@ export class DiscoverySyncService {
       dependencyLinks: 0,
       dependencyNone: 0,
       dependencyUnknown: 0,
+      unknownContainers: 0,
     }
 
     for (const { environment, containers, mapped } of discovered) {
@@ -326,10 +343,12 @@ export class DiscoverySyncService {
           }
         }
         if (!existing) {
-          const nameMatches = inventory.services.filter((item) => item.containerName.trim().toLowerCase() === identity)
-          const onHost = nameMatches.filter((item) => item.hostId === hostId)
+          // Identity is host-scoped: the same container name on a different
+          // verified host is a separate service. Contradictory duplicates on
+          // this host fail closed.
+          const onHost = inventory.services.filter((item) => item.hostId === hostId && item.containerName.trim().toLowerCase() === identity)
           if (onHost.length === 1) existing = onHost[0]
-          else if (nameMatches.length > 0) { summary.conflicts += 1; continue }
+          else if (onHost.length > 1) { summary.conflicts += 1; continue }
         }
 
         let serviceId: string
@@ -338,11 +357,11 @@ export class DiscoverySyncService {
         const portsObservable = raw !== undefined && ['running', 'restarting'].includes(raw.state.trim().toLowerCase()) && !raw.networks.includes('host')
         const replacesIdentity = record && record.identity !== identity ? { replacesIdentity: record.identity } : {}
         if (existing) {
-          const previous = record ? parseObserved(record.observed) : undefined
-          const crossPrevious = crossPreviousFor(existing.id)
+          const previous = appliedSnapshotFor(existing.id)
+          const ownPrevious = record ? parseObserved(record.observed) : undefined
           if (ownsService(existing.id, true)) {
-            const reconciled = reconcile(existing, candidate, previous, crossPrevious, now, dependency, portsObservable)
-            const observed = JSON.stringify(observedSnapshot(reconciled.service, candidate, dependency, reconciled.observedDependencyIds, portsObservable, previous?.ports ?? crossPrevious?.ports))
+            const reconciled = reconcile(existing, candidate, previous, ownPrevious?.applied ? ownPrevious : undefined, now, dependency, portsObservable)
+            const observed = JSON.stringify(observedSnapshot(reconciled.service, candidate, dependency, reconciled.observedDependencyIds, portsObservable, previous?.ports, reconciled.appliedFields))
             services.push({
               environmentId: environment.id,
               identity,
@@ -384,7 +403,11 @@ export class DiscoverySyncService {
             identity,
             containerId: candidate.containerId,
             create: created,
-            observed: JSON.stringify(observedSnapshot(created, candidate, dependency, created.dependencyIds, portsObservable, undefined)),
+            observed: JSON.stringify(observedSnapshot(created, candidate, dependency, created.dependencyIds, portsObservable, undefined, {
+              ...(created.dockerImage ? { dockerImage: created.dockerImage } : {}),
+              ...(created.network ? { network: created.network } : {}),
+              status: created.status,
+            })),
           })
           summary.createdServices += 1
           summary.secretMountsSkipped += candidate.paths.filter((item) => isSensitiveHostPath(item.hostPath)).length
@@ -416,11 +439,21 @@ export class DiscoverySyncService {
     // vanished source must never erase another successful source's evidence,
     // and a failed or unknown source is not proof of absence.
     const absentServiceIds = new Set<string>()
+    const absenceAllowed = (serviceId: string, environmentId: number): boolean => {
+      // Only a complete, successful discovery of this environment can prove
+      // absence. A source that was not returned, was skipped by a host
+      // conflict, or had partial access leaves the state unknown.
+      if (!reconciledEnvironmentIds.has(environmentId)) { summary.unknownContainers += 1; return false }
+      if (!ownsService(serviceId, false)) return false
+      // Another source still claims presence (or is stale/unknown). Only
+      // explicit missing records from every other source allow absence.
+      if (otherSourcePresent.has(serviceId)) { summary.unknownContainers += 1; return false }
+      return true
+    }
     for (const record of records) {
       if (!record.serviceId || matchedServiceIds.has(record.serviceId) || absentServiceIds.has(record.serviceId)) continue
       if (!inventory.services.some((item) => item.id === record.serviceId)) continue
-      if (!ownsService(record.serviceId, false)) continue
-      if ([...(sourceOrigins.get(record.serviceId) ?? [])].some((origin) => origin !== this.source.origin)) continue
+      if (!absenceAllowed(record.serviceId, record.environmentId)) continue
       absentServiceIds.add(record.serviceId)
       observations.push({
         serviceId: record.serviceId,
@@ -435,8 +468,7 @@ export class DiscoverySyncService {
     for (const bound of bindings.containers) {
       if (!bound.serviceId || matchedServiceIds.has(bound.serviceId) || absentServiceIds.has(bound.serviceId)) continue
       if (records.some((item) => item.serviceId === bound.serviceId)) continue
-      if (!ownsService(bound.serviceId, false)) continue
-      if ([...(sourceOrigins.get(bound.serviceId) ?? [])].some((origin) => origin !== this.source.origin)) continue
+      if (!absenceAllowed(bound.serviceId, bound.environmentId)) continue
       absentServiceIds.add(bound.serviceId)
       observations.push({
         serviceId: bound.serviceId,
@@ -578,39 +610,52 @@ function reconcile(
   existing: InventoryService,
   candidate: PortainerServiceCandidate,
   previous: ObservedSnapshot | undefined,
-  crossPrevious: ObservedSnapshot | undefined,
+  ownPrevious: ObservedSnapshot | undefined,
   now: string,
   dependency: DependencyDiscovery,
   portsObservable: boolean,
-): { service: Omit<InventoryService, 'revision'>; changed: boolean; manual: number; conflicts: number; secretMounts: number; observedDependencyIds: string[] } {
+): {
+  service: Omit<InventoryService, 'revision'>
+  changed: boolean
+  manual: number
+  conflicts: number
+  secretMounts: number
+  observedDependencyIds: string[]
+  appliedFields: Partial<Record<'dockerImage' | 'network' | 'status', string>>
+} {
   const next = structuredClone(existing)
   let changed = false
   let manual = 0
   let conflicts = 0
   let secretMounts = 0
+  const appliedFields: Partial<Record<'dockerImage' | 'network' | 'status', string>> = {}
 
   const scalar = (key: 'dockerImage' | 'network' | 'status') => {
     const observed = candidate[key]
     const target = next as unknown as Record<string, unknown>
-    // A field is owned when it still equals what either source last observed;
-    // otherwise a human changed it and it is preserved.
-    const priors = [previous, crossPrevious]
-      .map((snapshot) => snapshot as unknown as Record<string, unknown> | undefined)
-      .map((snapshot) => snapshot?.[key])
-      .filter((value) => value !== undefined)
-    if (!observed || target[key] === observed) return
-    if (!target[key]) { target[key] = observed; changed = true; return }
-    if (priors.includes(target[key])) { target[key] = observed; changed = true; return }
+    if (!observed) return
+    if (target[key] === observed) { appliedFields[key] = observed; return }
+    if (!target[key]) { target[key] = observed; appliedFields[key] = observed; changed = true; return }
+    // Ownership requires the exact value this source (or the last applying
+    // source) wrote. An old observed value that happens to equal a manual edit
+    // is not ownership.
+    if (previous?.appliedFields?.[key] !== undefined && target[key] === previous.appliedFields[key]) {
+      target[key] = observed
+      appliedFields[key] = observed
+      changed = true
+      return
+    }
     manual += 1
   }
   scalar('dockerImage')
   scalar('network')
   if (candidate.status !== 'retired') scalar('status')
+  else if (previous?.appliedFields?.status === next.status) appliedFields.status = next.status
 
   // A stopped or host-networked container does not report a complete port list.
   // Keep the last known owned rows and their fingerprint; absence is not removal.
   if (portsObservable) {
-    const oldPorts = previous?.ports ?? crossPrevious?.ports ?? []
+    const oldPorts = previous?.ports ?? []
     const oldPortsById = new Map(oldPorts.map((port) => [port.id, port]))
     const currentPortsById = new Map(next.ports.map((port) => [port.id, port]))
     const matchedOldPorts = new Set<string>()
@@ -654,6 +699,9 @@ function reconcile(
     }
     for (const old of oldPorts) {
       if (matchedOldPorts.has(old.id)) continue
+      // Only the source that applied a row may remove it. A poorer source
+      // must not erase another source's verified ports.
+      if (!ownPrevious?.ports.some((port) => port.id === old.id && samePort(port, old))) continue
       const current = currentPortsById.get(old.id)
       if (!current || !portRemovalSafe(current, old)) { if (current) manual += 1; continue }
       next.ports = next.ports.filter((port) => port.id !== old.id)
@@ -662,7 +710,7 @@ function reconcile(
 
   }
 
-  const oldPaths = previous?.paths ?? crossPrevious?.paths ?? []
+  const oldPaths = previous?.paths ?? []
   const oldPathsById = new Map(oldPaths.map((item) => [item.id, item]))
   const currentPathsById = new Map(next.paths.map((item) => [item.id, item]))
   const matchedOldPaths = new Set<string>()
@@ -706,6 +754,8 @@ function reconcile(
   }
   for (const old of oldPaths) {
     if (matchedOldPaths.has(old.id)) continue
+    // Same ownership rule as ports: never erase another source's rows.
+    if (!ownPrevious?.paths.some((item) => item.id === old.id && item.hostPath === old.hostPath && item.containerPath === old.containerPath)) continue
     const current = currentPathsById.get(old.id)
     if (!current || !pathRemovalSafe(current, old)) { if (current) manual += 1; continue }
     next.paths = next.paths.filter((item) => item.id !== old.id)
@@ -718,7 +768,7 @@ function reconcile(
   // Dependencies are merged, never replaced wholesale: edges not written by a
   // previous sync are treated as manual and preserved. "unknown" keeps the last
   // observed set; "none" is only asserted from verified compose metadata.
-  const previousDependencyIds = [...new Set([...(previous?.dependencyIds ?? []), ...(crossPrevious?.dependencyIds ?? [])])]
+  const previousDependencyIds = previous?.dependencyIds ?? []
   const manualDependencyIds = next.dependencyIds.filter((id) => !previousDependencyIds.includes(id))
   const observedDependencyIds = (dependency.state === 'explicit'
     ? dependency.targetIds
@@ -738,7 +788,7 @@ function reconcile(
 
   const { revision, ...service } = next
   void revision
-  return { service, changed, manual, conflicts, secretMounts, observedDependencyIds }
+  return { service, changed, manual, conflicts, secretMounts, observedDependencyIds, appliedFields }
 }
 
 /**
@@ -747,17 +797,20 @@ function reconcile(
  * reconciliation logic never writes them from this snapshot.
  */
 function observedSnapshot(
-  service: { ports: InventoryPort[]; paths: InventoryPath[] },
+  service: { dockerImage: string; network: string; status: InventoryService['status']; ports: InventoryPort[]; paths: InventoryPath[] },
   candidate: PortainerServiceCandidate,
   dependency: DependencyDiscovery,
   dependencyIds: string[],
   portsObservable: boolean,
   retainedPorts: InventoryPort[] | undefined,
+  appliedFields: Partial<Record<'dockerImage' | 'network' | 'status', string>>,
 ): ObservedSnapshot {
   return {
-    dockerImage: candidate.dockerImage,
-    network: candidate.network,
-    status: candidate.status,
+    applied: true,
+    appliedFields,
+    dockerImage: service.dockerImage,
+    network: service.network,
+    status: service.status,
     dependencyState: dependency.state,
     dependencyIds,
     // When ports cannot be observed (stopped or host networking), keep the last

@@ -203,15 +203,33 @@ describe('DockerSyncService', () => {
     first.stop(); second.stop(); third.stop()
   })
 
-  it('keeps same container names on distinct hosts separate and fails closed on ambiguity', async () => {
+  it('allows the same container name on distinct verified hosts and fails closed on same-host duplicates', async () => {
     const { repository } = fixture()
     const alpha = docker(repository, client(async () => [container({ id: 'alpha-web', names: ['/web'] })], targetA.url, targetA.name), targetA)
     await alpha.syncNow()
     const beta = docker(repository, client(async () => [container({ id: 'beta-web', names: ['/web'] })], targetB.url, targetB.name), targetB)
     const status = await beta.syncNow()
-    expect(repository.listServices()).toHaveLength(1)
-    expect(status.summary.conflicts).toBeGreaterThanOrEqual(1)
-    alpha.stop(); beta.stop()
+    expect(repository.listHosts()).toHaveLength(2)
+    expect(repository.listServices()).toHaveLength(2)
+    expect(status.summary.conflicts).toBe(0)
+
+    // A contradictory duplicate on the same verified host fails closed.
+    const host = repository.listHosts().find((item) => item.name === targetA.name)!
+    const timestamp = '2026-12-18T12:00:00.000Z'
+    repository.createService({
+      id: 'duplicate-service', name: 'Duplicate', containerName: 'dup', dockerImage: '', description: '',
+      applicationUrl: '', status: 'active', hostId: host.id, internalUrl: '', ports: [], paths: [], network: '',
+      exposure: 'unknown', dependencyIds: [], notes: '', createdAt: timestamp, updatedAt: timestamp,
+    })
+    repository.createService({
+      id: 'duplicate-service-2', name: 'Duplicate 2', containerName: 'dup', dockerImage: '', description: '',
+      applicationUrl: '', status: 'active', hostId: host.id, internalUrl: '', ports: [], paths: [], network: '',
+      exposure: 'unknown', dependencyIds: [], notes: '', createdAt: timestamp, updatedAt: timestamp,
+    })
+    const gamma = docker(repository, client(async () => [container({ id: 'gamma-dup', names: ['/dup'] })], targetA.url, targetA.name), { id: 'gamma', name: targetA.name, url: targetA.url })
+    const gammaStatus = await gamma.syncNow()
+    expect(gammaStatus.summary.conflicts).toBeGreaterThanOrEqual(1)
+    alpha.stop(); beta.stop(); gamma.stop()
   })
 
   it('re-keys a renamed container and updates a recreated one without stale missing records', async () => {
@@ -239,6 +257,137 @@ describe('DockerSyncService', () => {
     expect(records[0]).toMatchObject({ identity: 'renamed', containerId: 'container-recreated' })
     expect(records[0].missingSince).toBeUndefined()
     synced.stop()
+  })
+
+  it('does not assert absence when the environment was not returned', async () => {
+    const { repository } = fixture()
+    let clock = Date.parse('2026-12-18T12:00:00Z')
+    const now = () => clock
+    const healthy = client(async () => [container({ id: 'env-container', names: ['/env'] })], targetA.url, targetA.name)
+    const synced = docker(repository, healthy, targetA, now)
+    await synced.syncNow()
+    const serviceId = repository.listServices()[0].id
+
+    const partial: PreviewClient = { ...healthy, environments: async () => [], containers: async () => [] }
+    clock += 1_000
+    const status = await docker(repository, partial, targetA, now).syncNow()
+    expect(status.summary.unknownContainers).toBeGreaterThanOrEqual(1)
+    expect(repository.listServices().find((item) => item.id === serviceId)!.observation).toMatchObject({ containerPresent: true })
+    synced.stop()
+  })
+
+  it('asserts absence only when every other source reports missing', async () => {
+    const { repository } = fixture()
+    let clock = Date.parse('2026-12-18T12:00:00Z')
+    const now = () => clock
+    let alphaContainers = [container({ id: 'shared', names: ['/shared'] })]
+    let watcherContainers = [container({ id: 'shared', names: ['/shared'] })]
+    const alpha = docker(repository, client(async () => alphaContainers, targetA.url, targetA.name), targetA, now)
+    const watcher = portainer(repository, client(async () => watcherContainers, targetA.url, targetA.name), now)
+
+    await alpha.syncNow()
+    const serviceId = repository.listServices()[0].id
+    clock += 1_000
+    await watcher.syncNow()
+
+    // One source missing, one still present: no absence.
+    alphaContainers = []
+    clock += 1_000
+    await alpha.syncNow()
+    expect(repository.listServices().find((item) => item.id === serviceId)!.observation).toMatchObject({ containerPresent: true })
+
+    // The other source also observes it gone, then both explicitly report missing.
+    watcherContainers = []
+    clock += 1_000
+    await watcher.syncNow()
+    clock += 1_000
+    await alpha.syncNow()
+    expect(repository.listServices().find((item) => item.id === serviceId)!.observation).toMatchObject({ containerPresent: false })
+    alpha.stop()
+    watcher.stop()
+  })
+
+  it('does not treat an old applied value as ownership after a manual edit', async () => {
+    const { repository } = fixture()
+    let clock = Date.parse('2026-12-18T12:00:00Z')
+    const now = () => clock
+    let image = 'nginx:1'
+    const containers = () => [container({ id: 'owned', names: ['/owned'], image })]
+    const fromDocker = docker(repository, client(async () => containers(), targetA.url, targetA.name), targetA, now)
+    const fromPortainer = portainer(repository, client(async () => containers(), targetA.url, targetA.name), now)
+
+    await fromDocker.syncNow()
+    clock += 1_000
+    image = 'nginx:2'
+    await fromPortainer.syncNow()
+    expect(repository.listServices()[0].dockerImage).toBe('nginx:2')
+
+    // Manual edit back to a value an older source once observed.
+    const current = repository.listServices()[0]
+    const { revision, ...record } = current
+    repository.updateService({ ...record, dockerImage: 'nginx:1' }, revision)
+
+    clock += 1_000
+    image = 'nginx:3'
+    await fromDocker.syncNow()
+    expect(repository.listServices()[0].dockerImage).toBe('nginx:1')
+    fromDocker.stop()
+    fromPortainer.stop()
+  })
+
+  it('ignores a stale non-owner snapshot when selecting applied provenance', async () => {
+    const { database, repository } = fixture()
+    let clock = Date.parse('2026-12-18T12:00:00Z')
+    const now = () => clock
+    let image = 'nginx:1'
+    const synced = docker(repository, client(async () => [container({ id: 'prior', names: ['/prior'], image })], targetA.url, targetA.name), targetA, now)
+    await synced.syncNow()
+    const serviceId = repository.listServices()[0].id
+
+    // A newer record from another origin that never applied anything.
+    database.connection.prepare(`
+      INSERT INTO portainer_sync_services (origin, environment_id, identity, container_id, service_id, observed_json, last_seen_at)
+      VALUES ('docker:stale', 1, 'prior', 'prior', ?, ?, '2026-12-18T12:00:02.000Z')
+    `).run(serviceId, JSON.stringify({ dockerImage: '', network: '', status: 'active', ports: [], paths: [], dependencyIds: [] }))
+
+    clock = Date.parse('2026-12-18T12:00:03Z')
+    image = 'nginx:9'
+    await synced.syncNow()
+    expect(repository.listServices()[0].dockerImage).toBe('nginx:9')
+    synced.stop()
+  })
+
+  it('retains Portainer dependencies, ports and evidence when Docker cannot observe them', async () => {
+    const { repository } = fixture()
+    let clock = Date.parse('2026-12-18T12:00:00Z')
+    const now = () => clock
+    const dbContainer: DockerContainer = {
+      ...container({ id: 'db', names: ['/db'], ports: [{ privatePort: 5432, publicPort: 15432, type: 'tcp', ip: '0.0.0.0' }] }),
+      compose: { project: 'app', service: 'db', dependsOn: [], dependsOnState: 'empty' },
+    }
+    const webContainer: DockerContainer = {
+      ...container({ id: 'web', names: ['/web'], ports: [{ privatePort: 80, publicPort: 8080, type: 'tcp', ip: '0.0.0.0' }] }),
+      compose: { project: 'app', service: 'web', dependsOn: ['db'], dependsOnState: 'parsed' },
+    }
+    const rich = portainer(repository, client(async () => [dbContainer, webContainer], targetA.url, targetA.name), now)
+    await rich.syncNow()
+    const web = repository.listServices().find((item) => item.containerName === 'web')!
+    expect(web.dependencyIds).toHaveLength(1)
+    expect(web.ports).toHaveLength(1)
+
+    // Direct Docker has no Compose metadata and no port data: a poorer source.
+    clock += 1_000
+    const poor = docker(repository, client(async () => [
+      container({ id: 'db', names: ['/db'] }),
+      container({ id: 'web', names: ['/web'] }),
+    ], targetA.url, targetA.name), targetA, now)
+    await poor.syncNow()
+    const after = repository.listServices().find((item) => item.containerName === 'web')!
+    expect(after.dependencyIds).toEqual(web.dependencyIds)
+    expect(after.ports.map((item) => item.id)).toEqual(web.ports.map((item) => item.id))
+    expect(after.observation).toMatchObject({ containerPresent: true })
+    rich.stop()
+    poor.stop()
   })
 
   it('skips sensitive mounts and named volumes', async () => {

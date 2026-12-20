@@ -241,18 +241,6 @@ export class SqliteInventoryRepository {
     }))
   }
 
-  /** Origins that currently hold a record or import binding for each service. */
-  serviceSourceOrigins(): Array<{ serviceId: string; origin: string }> {
-    const rows = this.connection.prepare(`
-      SELECT service_id, origin FROM portainer_sync_services WHERE service_id IS NOT NULL
-      UNION
-      SELECT b.service_id, s.origin
-      FROM portainer_container_bindings b JOIN portainer_sources s ON s.id = b.source_id
-      WHERE b.service_id IS NOT NULL
-    `).all() as Array<{ service_id: string; origin: string }>
-    return rows.map((row) => ({ serviceId: row.service_id, origin: row.origin }))
-  }
-
   importPortainer(selection: PortainerImportSelection): PortainerImportResult {
     if (!selection.services.length) throw new InventoryValidationError('Select at least one container to import')
     for (const { host } of selection.hosts) validateHost(host)
